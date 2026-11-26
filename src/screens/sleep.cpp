@@ -1,4 +1,4 @@
-#include "sleep.h"
+#include "sleep_screen.h"
 #include <Wire.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
@@ -15,6 +15,7 @@
 static Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
 static bool oledReady = false;
 static int currentFrame = 0;
+static unsigned long lastFrameMs = 0;
 
 // 'frame_28_src085_140ms', 76x64px
 const unsigned char sleep_bitmap_frame_28_src085_140ms [] PROGMEM = {
@@ -1386,6 +1387,7 @@ void initSleepAnimation(uint8_t sdaPin, uint8_t sclPin) {
 
   oledReady = true;
   currentFrame = 0;
+  lastFrameMs = 0;
   display.clearDisplay();
   display.display();
   Serial.println("SLEEP OLED 준비 완료");
@@ -1393,18 +1395,22 @@ void initSleepAnimation(uint8_t sdaPin, uint8_t sclPin) {
 
 void resetSleepAnimation() {
   currentFrame = 0;
+  lastFrameMs = 0;
 }
 
 void stepSleepAnimation() {
   if (!oledReady) return;
+
+  const unsigned long now = millis();
+  uint16_t waitMs = pgm_read_word(&frameDelays[currentFrame]);
+  if (now - lastFrameMs < waitMs) return;
+  lastFrameMs = now;
 
   int posX = (SCREEN_WIDTH - BITMAP_WIDTH) / 2;
   int posY = 0;
 
   const unsigned char* bmp =
       (const unsigned char*)pgm_read_ptr(&sleep_bitmap_allArray[currentFrame]);
-  uint16_t waitMs = pgm_read_word(&frameDelays[currentFrame]);
-
   display.clearDisplay();
   display.drawBitmap(
     posX,
@@ -1417,5 +1423,4 @@ void stepSleepAnimation() {
   display.display();
 
   currentFrame = (currentFrame + 1) % sleep_bitmap_allArray_LEN;
-  delay(waitMs);
 }
