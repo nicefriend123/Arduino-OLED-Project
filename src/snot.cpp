@@ -2,6 +2,8 @@
 #include <Wire.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
+#include <stdio.h>
+#include <string.h>
 
 #define SCREEN_WIDTH 128
 #define SCREEN_HEIGHT 64
@@ -742,6 +744,19 @@ const unsigned char* snot_bitmap_allArray[18] = {
 };
 
 
+static bool homeAnimationEnabled = true;
+static unsigned long lastHomeFrameMs = 0;
+static int homeFrame = 0;
+static unsigned long homeClockBaseMs = 0;
+static unsigned long homeLastClockMs = 0;
+static int homeYear = 2026;
+static int homeMonth = 1;
+static int homeDay = 1;
+static int homeHour = 0;
+static int homeMinute = 0;
+static int homeSecond = 0;
+static bool homeClockInitialized = false;
+
 static const uint16_t frameDelays[18] = {
   30,  // frame_00_src000_30ms
   100, // frame_01_src001_100ms
@@ -763,6 +778,104 @@ static const uint16_t frameDelays[18] = {
   100  // frame_17_src033_100ms
 };
 
+static int monthFromText(const char* month) {
+  const char* names[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+  for (int i = 0; i < 12; ++i) {
+    if (strncmp(month, names[i], 3) == 0) return i + 1;
+  }
+  return 1;
+}
+
+static bool isLeapYear(int year) {
+  return (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+}
+
+static int daysInMonth(int year, int month) {
+  static const uint8_t days[] = {31,28,31,30,31,30,31,31,30,31,30,31};
+  if (month == 2 && isLeapYear(year)) return 29;
+  return days[month - 1];
+}
+
+static void initializeBuildClock() {
+  // 외부 RTC/BLE 없이 동작시키기 위한 임시 시계:
+  // 펌웨어를 컴파일한 날짜와 시간을 시작값으로 사용한다.
+  char monthText[4] = {0};
+  int day = 1, year = 2026, hour = 0, minute = 0, second = 0;
+  sscanf(__DATE__, "%3s %d %d", monthText, &day, &year);
+  sscanf(__TIME__, "%d:%d:%d", &hour, &minute, &second);
+
+  homeYear = year;
+  homeMonth = monthFromText(monthText);
+  homeDay = day;
+  homeHour = hour;
+  homeMinute = minute;
+  homeSecond = second;
+  homeClockBaseMs = millis();
+  homeLastClockMs = homeClockBaseMs;
+  homeClockInitialized = true;
+}
+
+static void updateHomeClock() {
+  if (!homeClockInitialized) initializeBuildClock();
+
+  const unsigned long now = millis();
+  const unsigned long elapsed = now - homeLastClockMs;
+  if (elapsed < 1000) return;
+
+  // loop 지연이 발생해도 누적된 초를 반영한다.
+  const unsigned long elapsedSeconds = elapsed / 1000;
+  homeLastClockMs += elapsedSeconds * 1000;
+
+  unsigned long totalSeconds = (unsigned long)homeSecond + elapsedSeconds;
+  homeSecond = totalSeconds % 60;
+  unsigned long totalMinutes = (unsigned long)homeMinute + totalSeconds / 60;
+  homeMinute = totalMinutes % 60;
+  unsigned long totalHours = (unsigned long)homeHour + totalMinutes / 60;
+  homeHour = totalHours % 24;
+  unsigned long addedDays = totalHours / 24;
+
+  while (addedDays > 0) {
+    const int remaining = daysInMonth(homeYear, homeMonth) - homeDay;
+    if (addedDays <= (unsigned long)remaining) {
+      homeDay += addedDays;
+      addedDays = 0;
+    } else {
+      addedDays -= (unsigned long)(remaining + 1);
+      homeDay = 1;
+      homeMonth++;
+      if (homeMonth > 12) {
+        homeMonth = 1;
+        homeYear++;
+      }
+    }
+  }
+}
+
+static void drawScaledSnotFrame(int frameIndex, int x, int y, int targetW, int targetH) {
+  // 기존 71x64 비트맵을 작은 버퍼로 최근접 축소한다.
+  // 원본 프레임 데이터는 변경하지 않는다.
+  const int sourceW = BITMAP_WIDTH;
+  const int sourceH = BITMAP_HEIGHT;
+  const int sourceStride = (sourceW + 7) / 8;
+  const int targetStride = (targetW + 7) / 8;
+  uint8_t scaled[(48 * 48 + 7) / 8] = {0};
+
+  const unsigned char* source = snot_bitmap_allArray[frameIndex];
+  for (int dy = 0; dy < targetH; ++dy) {
+    const int sy = dy * sourceH / targetH;
+    for (int dx = 0; dx < targetW; ++dx) {
+      const int sx = dx * sourceW / targetW;
+      const uint8_t sourceByte = pgm_read_byte(source + sy * sourceStride + sx / 8);
+      const bool pixelOn = (sourceByte & (0x80 >> (sx & 7))) != 0;
+      if (pixelOn) {
+        scaled[dy * targetStride + dx / 8] |= (0x80 >> (dx & 7));
+      }
+    }
+  }
+
+  display.drawBitmap(x, y, scaled, targetW, targetH, SSD1306_WHITE);
+}
+
 void initSnotAnimation(uint8_t sdaPin, uint8_t sclPin) {
   Wire.begin(sdaPin, sclPin);
 
@@ -775,27 +888,96 @@ void initSnotAnimation(uint8_t sdaPin, uint8_t sclPin) {
   oledReady = true;
   display.clearDisplay();
   display.display();
+  initializeBuildClock();
   Serial.println("OLED 준비 완료");
 }
 
-void stepSnotAnimation() {
+void resetHomeScreen() {
+  homeFrame = 0;
+  lastHomeFrameMs = 0;
+  homeAnimationEnabled = true;
+  if (!homeClockInitialized) initializeBuildClock();
+}
+
+void toggleHomeAnimation() {
+  homeAnimationEnabled = !homeAnimationEnabled;
+}
+
+bool isHomeAnimationEnabled() {
+  return homeAnimationEnabled;
+}
+
+void stepHomeScreen() {
   if (!oledReady) return;
 
-  int posX = (SCREEN_WIDTH - BITMAP_WIDTH) / 2;
-  int posY = 0;
+  updateHomeClock();
+  const unsigned long now = millis();
+  if (homeAnimationEnabled && (now - lastHomeFrameMs >= frameDelays[homeFrame])) {
+    lastHomeFrameMs = now;
+    homeFrame = (homeFrame + 1) % snot_bitmap_allArray_LEN;
+  }
 
   display.clearDisplay();
-  display.drawBitmap(
-    posX,
-    posY,
-    snot_bitmap_allArray[currentFrame],
-    BITMAP_WIDTH,
-    BITMAP_HEIGHT,
-    SSD1306_WHITE
-  );
-  display.display();
+  display.setTextColor(SSD1306_WHITE);
 
-  uint16_t waitMs = frameDelays[currentFrame];
+  // 상단 한 줄: 왼쪽 날짜, 오른쪽 현재 시간
+  display.setTextSize(1);
+  display.setCursor(2, 1);
+  display.printf("%04d.%02d.%02d", homeYear, homeMonth, homeDay);
+
+  display.setCursor(80, 1);
+  if (homeClockInitialized) {
+    if (homeHour < 10) display.print('0');
+    display.print(homeHour);
+    display.print(':');
+    if (homeMinute < 10) display.print('0');
+    display.print(homeMinute);
+    display.print(':');
+    if (homeSecond < 10) display.print('0');
+    display.print(homeSecond);
+  }
+
+  // 두 번째 줄부터 메뉴 바로 위까지 애니메이션 영역으로 사용
+  // 원본 71x64 비율을 유지하면서 약 46x41 크기로 확대
+  drawScaledSnotFrame(homeFrame, 41, 10, 46, 41);
+
+  // 하단: 실제 버튼 위치에 맞춘 4개 메뉴
+  const int boxY = 53;
+  const int boxH = 11;
+  const int boxW = 32;
+  const char* labels[4] = {"TIMER", "CHEER", "EXTRA", "ANIM"};
+  for (int i = 0; i < 4; ++i) {
+    const int x = i * 32;
+    display.drawRect(x, boxY, boxW, boxH, SSD1306_WHITE);
+    display.setTextSize(1);
+    const int textWidth = (int)strlen(labels[i]) * 6;
+    const int textX = x + (boxW - textWidth) / 2;
+    display.setCursor(textX, boxY + 2);
+    display.print(labels[i]);
+  }
+
+  // 애니메이션 정지 상태를 사용자가 알아볼 수 있게 표시
+  if (!homeAnimationEnabled) {
+    display.fillRect(105, 10, 21, 9, SSD1306_BLACK);
+    display.drawRect(105, 10, 21, 9, SSD1306_WHITE);
+    display.setTextSize(1);
+    display.setCursor(107, 11);
+    display.print("PAU");
+  }
+
+  display.display();
+}
+
+void stepSnotAnimation() {
+  // 기존 전체 화면 애니메이션 API는 호환성을 위해 남겨둔다.
+  if (!oledReady) return;
+  const unsigned long now = millis();
+  if (now - lastHomeFrameMs < frameDelays[currentFrame]) return;
+  lastHomeFrameMs = now;
+
+  display.clearDisplay();
+  const int posX = (SCREEN_WIDTH - BITMAP_WIDTH) / 2;
+  display.drawBitmap(posX, 0, snot_bitmap_allArray[currentFrame], BITMAP_WIDTH, BITMAP_HEIGHT, SSD1306_WHITE);
+  display.display();
   currentFrame = (currentFrame + 1) % snot_bitmap_allArray_LEN;
-  delay(waitMs);
 }
