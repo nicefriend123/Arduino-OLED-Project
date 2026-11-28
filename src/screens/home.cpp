@@ -192,7 +192,7 @@ void stepHomeScreen()
     const int boxY = 53;
     const int boxH = 11;
     const int boxW = 42;
-    const char *labels[3] = {"TIMER", "GAME", "MUSIC"};
+    const char *labels[3] = {"TIMER", "LETTER", "GAME"};
 
     for (int i = 0; i < 3; ++i)
     {

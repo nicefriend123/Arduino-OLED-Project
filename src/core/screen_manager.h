@@ -5,8 +5,8 @@ enum class ScreenMode : uint8_t {
     HOME,
     SLEEP,
     TIMER,
-    GAME,
-    MUSIC
+    LETTER,
+    GAME
 };
 
 void initScreenManager();

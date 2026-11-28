@@ -1,4 +1,4 @@
-#include "music.h"
+#include "letter.h"
 #include <Wire.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
@@ -13,14 +13,14 @@ constexpr uint16_t NOTE_GAP_MS = 45;
 
 Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
 
-struct MusicNote {
+struct LetterNote {
   uint16_t frequency;
   uint16_t durationMs;
 };
 
 // "Airplane" (Mary Had a Little Lamb) melody, using E4, D4 and C4.
 // Each entry is one note; the short gap keeps repeated notes distinct.
-constexpr MusicNote melody[] = {
+constexpr LetterNote melody[] = {
   {330, 260}, {294, 260}, {262, 260}, {294, 260},
   {330, 260}, {330, 260}, {330, 500},
   {294, 260}, {294, 260}, {294, 500},
@@ -106,14 +106,14 @@ void updateSong() {
   startNote();
 }
 
-void drawMusicScreen() {
+void drawLetterScreen() {
   if (!oledReady) return;
 
   display.clearDisplay();
   display.setTextColor(SSD1306_WHITE);
   display.setTextSize(1);
   display.setCursor(0, 0);
-  display.print(F("MUSIC PLAYER"));
+  display.print(F("LETTER PLAYER"));
   display.drawLine(0, 10, 127, 10, SSD1306_WHITE);
 
   display.setTextSize(2);
@@ -148,7 +148,7 @@ void drawMusicScreen() {
 }
 } // namespace
 
-void initMusicScreen(uint8_t sdaPin, uint8_t sclPin, uint8_t selectedBuzzerPin) {
+void initLetterScreen(uint8_t sdaPin, uint8_t sclPin, uint8_t selectedBuzzerPin) {
   buzzerPin = selectedBuzzerPin;
   pinMode(buzzerPin, OUTPUT);
   silenceBuzzer();
@@ -156,7 +156,7 @@ void initMusicScreen(uint8_t sdaPin, uint8_t sclPin, uint8_t selectedBuzzerPin) 
   Wire.begin(sdaPin, sclPin);
   oledReady = display.begin(SSD1306_SWITCHCAPVCC, SCREEN_ADDRESS);
   if (!oledReady) {
-    Serial.println(F("[MUSIC] OLED initialization failed"));
+    Serial.println(F("[LETTER] OLED initialization failed"));
   }
 
   noteIndex = 0;
@@ -168,14 +168,14 @@ void initMusicScreen(uint8_t sdaPin, uint8_t sclPin, uint8_t selectedBuzzerPin) 
   lastDrawMs = 0;
 
   startSong();
-  drawMusicScreen();
-  Serial.println(F("[MUSIC] Airplane melody started"));
+  drawLetterScreen();
+  Serial.println(F("[LETTER] Airplane melody started"));
 }
 
-void handleMusicButtons(bool sw1, bool sw2) {
+void handleLetterButtons(bool sw1, bool sw2) {
   if (sw1) {
     startSong();
-    Serial.println(F("[MUSIC] Replay"));
+    Serial.println(F("[LETTER] Replay"));
     return;
   }
 
@@ -183,24 +183,24 @@ void handleMusicButtons(bool sw1, bool sw2) {
     if (!playing) return;
     if (paused) {
       resumeSong();
-      Serial.println(F("[MUSIC] Resume"));
+      Serial.println(F("[LETTER] Resume"));
     } else {
       pauseSong();
-      Serial.println(F("[MUSIC] Pause"));
+      Serial.println(F("[LETTER] Pause"));
     }
   }
 }
 
-void stepMusicScreen() {
+void stepLetterScreen() {
   updateSong();
 
   const unsigned long now = millis();
   if (now - lastDrawMs < DRAW_INTERVAL_MS) return;
   lastDrawMs = now;
-  drawMusicScreen();
+  drawLetterScreen();
 }
 
-void exitMusicScreen() {
+void exitLetterScreen() {
   silenceBuzzer();
   playing = false;
   paused = false;
@@ -210,5 +210,5 @@ void exitMusicScreen() {
     display.clearDisplay();
     display.display();
   }
-  Serial.println(F("[MUSIC] Stopped"));
+  Serial.println(F("[LETTER] Stopped"));
 }
