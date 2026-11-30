@@ -3,341 +3,1304 @@
 #include <Wire.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
+#include <math.h>
+#include <stdio.h>
 
-namespace {
-constexpr int SCREEN_WIDTH = 128;
-constexpr int SCREEN_HEIGHT = 64;
-constexpr int OLED_RESET = -1;
-constexpr uint8_t SCREEN_ADDRESS = 0x3C;
+namespace
+{
+    constexpr int SCREEN_WIDTH = 128;
+    constexpr int SCREEN_HEIGHT = 64;
+    constexpr int OLED_RESET = -1;
+    constexpr uint8_t SCREEN_ADDRESS = 0x3C;
 
-Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
-bool oledReady = false;
+    // Dice timing: 3x the previous base speed, plus +0.4x per extra tap.
+    constexpr uint16_t DICE_BASE_TICK_INTERVAL_MS = 57; // about 170ms / 3
+    constexpr uint16_t DICE_MIN_TICK_INTERVAL_MS = 18;
+    constexpr unsigned long DICE_EXTRA_TIME_PER_TAP_MS = 300UL;
+    constexpr float DICE_SPEED_INCREASE_PER_TAP = 0.40f;
 
-enum class GamePage : uint8_t {
-    GAME_MENU,
-    ROULETTE,
-    DICE,
-    CHOICE_MENU,
-    CHOICE
-};
+    Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
+    bool oledReady = false;
 
-enum class RouletteState : uint8_t {
-    READY,
-    SPINNING,
-    RESULT
-};
+    enum class GamePage : uint8_t
+    {
+        GAME_MENU,
+        SLOT_MACHINE,
+        DICE,
+        CHOICE_MENU,
+        CHOICE
+    };
 
-enum class DiceState : uint8_t {
-    READY,
-    ROLLING,
-    RESULT
-};
+    enum class SlotState : uint8_t
+    {
+        READY,
+        SPINNING,
+        RESULT
+    };
 
-enum class ChoiceState : uint8_t {
-    READY,
-    DECIDING,
-    RESULT
-};
+    enum class DiceState : uint8_t
+    {
+        READY,
+        PRE_JUMP,
+        ROLLING,
+        RESULT
+    };
 
-GamePage page = GamePage::GAME_MENU;
-int gameMenuIndex = 0;
-int choiceMenuIndex = 0;
+    enum class ChoiceState : uint8_t
+    {
+        READY,
+        DECIDING,
+        RESULT
+    };
 
-const char *gameMenuItems[] = {
-    "ROULETTE",
-    "DICE",
-    "CHOICE",
-    "BACK"
-};
+    GamePage page = GamePage::GAME_MENU;
+    int gameMenuIndex = 0;
+    int choiceMenuIndex = 0;
 
-const char *choiceMenuItems[] = {
-    "DO IT?",
-    "GO?",
-    "BUY IT?",
-    "BACK"
-};
+    const char *gameMenuItems[] = {
+        "SLOT MACHINE",
+        "DICE",
+        "CHOICE",
+        "BACK"};
 
-struct FoodCategory {
-    const char *name;
-    const char *items[5];
-    uint8_t count;
-};
+    const char *choiceMenuItems[] = {
+        "할래말래?",
+        "갈래말래?",
+        "살래말래?",
+        "뒤로가기"};
 
-const FoodCategory categories[] = {
-    {"RICE", {"RICE BOWL", "FRIED RICE", "BIBIMBAP", "GIMBAP", "RICE SOUP"}, 5},
-    {"NOODLES", {"PASTA", "RAMEN", "COLD NOODLES", "NOODLE SOUP", "UDON"}, 5},
-    {"SOUP", {"STEW", "HOT POT", "CASSEROLE", "SOUP", "BEEF SOUP"}, 5},
-    {"MEAT/SEA", {"GRILLED", "STEAMED", "BRAISED", "FRIED", "SASHIMI"}, 5},
-    {"QUICK BITES", {"TTEOKBOKKI", "SOONDAE", "FRIED BITES", "SANDWICH", "BURGER"}, 5},
-    {"WILDCARD", {"PIZZA", "CHICKEN", "SUSHI", "TACOS", "SALAD"}, 5}
-};
+    // A single large Korean food reel replaces the three small category reels.
+    const char *foodMenus[] = {
+        "덮밥",
+        "볶음밥",
+        "비빔밥",
+        "김밥",
+        "국밥",
+        "파스타",
+        "라면",
+        "냉면",
+        "잔치국수",
+        "우동",
+        "부대찌개",
+        "샤브샤브",
+        "김치찌개",
+        "순두부찌개",
+        "갈비탕",
+        "삼겹구이",
+        "보쌈",
+        "갈비찜",
+        "돈까스",
+        "회덮밥",
+        "엽기떡볶이",
+        "분식세트",
+        "샌드위치",
+        "햄버거",
+        "피자",
+        "치킨",
+        "초밥",
+        "타코",
+        "샐러드",
+        "족발",
+        "김치찜",
+        "만두",
+        "마라탕",
+        "닭발",
+        "칼국수면",
+        "쌀국수면"
 
-constexpr uint8_t CATEGORY_COUNT = sizeof(categories) / sizeof(categories[0]);
+    };
+    constexpr uint8_t FOOD_MENU_COUNT = sizeof(foodMenus) / sizeof(foodMenus[0]);
 
-RouletteState rouletteState = RouletteState::READY;
-int rouletteDisplayCategory = 0;
-int rouletteResultCategory = 0;
-int rouletteResultItem = 0;
-unsigned long rouletteStartedMs = 0;
-unsigned long rouletteLastTickMs = 0;
-unsigned long rouletteTickIntervalMs = 65;
+    // ---------------------------------------------------------
+    // SINGLE FOOD SLOT REEL
+    // ---------------------------------------------------------
+    SlotState slotState = SlotState::READY;
+    int slotCurrentIndex = 0;
+    int slotTargetIndex = 0;
+    unsigned long slotStartedMs = 0;
+    unsigned long slotLastTickMs = 0;
+    unsigned long slotFinishAtMs = 0;
+    unsigned long slotTickIntervalMs = 48;
 
-DiceState diceState = DiceState::READY;
-int diceFace = 1;
-int diceAccelerations = 0;
-unsigned long diceLastTickMs = 0;
-unsigned long diceResultAtMs = 0;
-unsigned long diceTickIntervalMs = 220;
+    // ---------------------------------------------------------
+    // DICE
+    // ---------------------------------------------------------
+    DiceState diceState = DiceState::READY;
+    int diceFace = 1;
+    int diceAccelerations = 0;
+    uint16_t diceRotationStep = 0;
+    unsigned long diceStartedMs = 0;
+    unsigned long diceLastTickMs = 0;
+    unsigned long diceFinishAtMs = 0;
+    unsigned long diceRollDurationMs = 0;
+    unsigned long diceTickIntervalMs = DICE_BASE_TICK_INTERVAL_MS;
+    constexpr unsigned long DICE_PRE_JUMP_MS = 300UL;
 
-ChoiceState choiceState = ChoiceState::READY;
-int choiceType = 0;
-bool choicePreviewYes = true;
-bool choiceResultYes = false;
-unsigned long choiceStartedMs = 0;
-unsigned long choiceLastFlipMs = 0;
+    // ---------------------------------------------------------
+    // YES / NO CHOICE
+    // ---------------------------------------------------------
+    ChoiceState choiceState = ChoiceState::READY;
+    int choiceType = 0;
+    bool choicePreviewYes = true;
+    bool choiceResultYes = false;
+    unsigned long choiceStartedMs = 0;
+    unsigned long choiceLastFlipMs = 0;
+    constexpr unsigned long CHOICE_DECISION_DURATION_MS = 3600UL;
+    constexpr unsigned long CHOICE_FLIP_SLOW_MS = 360UL;
+    constexpr unsigned long CHOICE_FLIP_FAST_MS = 55UL;
 
-void drawCentered(const char *text, int y, uint8_t size = 1) {
-    display.setTextSize(size);
-    int16_t x1, y1;
-    uint16_t w, h;
-    display.getTextBounds(text, 0, 0, &x1, &y1, &w, &h);
-    int x = (SCREEN_WIDTH - (int)w) / 2;
-    if (x < 0) x = 0;
-    display.setCursor(x, y);
-    display.print(text);
-}
+    void drawCentered(const char *text, int y, uint8_t size = 1)
+    {
+        display.setTextSize(size);
+        int16_t x1, y1;
+        uint16_t w, h;
+        display.getTextBounds(text, 0, 0, &x1, &y1, &w, &h);
+        int x = (SCREEN_WIDTH - (int)w) / 2;
+        if (x < 0)
+            x = 0;
+        display.setCursor(x, y);
+        display.print(text);
+    }
 
-void drawHeader(const char *title) {
-    display.setTextSize(1);
-    display.setCursor(0, 0);
-    display.print(title);
-    display.drawLine(0, 10, 127, 10, SSD1306_WHITE);
-}
+    void drawHeader(const char *title)
+    {
+        display.setTextSize(1);
+        display.setCursor(0, 0);
+        display.print(title);
+        display.drawLine(0, 10, 127, 10, SSD1306_WHITE);
+    }
 
-void drawFooter(const char *text) {
-    display.drawLine(0, 53, 127, 53, SSD1306_WHITE);
-    drawCentered(text, 56, 1);
-}
+    void drawFooter(const char *text)
+    {
+        display.drawLine(0, 53, 127, 53, SSD1306_WHITE);
+        drawCentered(text, 56, 1);
+    }
 
-void resetRoulette() {
-    rouletteState = RouletteState::READY;
-    rouletteDisplayCategory = 0;
-    rouletteResultCategory = 0;
-    rouletteResultItem = 0;
-    rouletteStartedMs = 0;
-    rouletteLastTickMs = 0;
-    rouletteTickIntervalMs = 65;
-}
+    // Compact 16x16 Hangul glyphs for the food names below.
+    // These are stored in flash as constant data; no extra font library is required.
+    static const uint16_t koreanGlyphCodes[] = {0xAC00, 0xAC08, 0xAC1C, 0xAC70, 0xACB0, 0xACB9, 0xACE0, 0xACFC, 0xAD6C, 0xAD6D, 0xADFC, 0xAE30, 0xAE40, 0xAE4C, 0xB0C9, 0xB2ED, 0xB300, 0xB36E, 0xB3C8, 0xB3D9, 0xB450, 0xB4A4, 0xB4DC, 0xB5A1, 0xB77C, 0xB798, 0xB7EC, 0xB85C, 0xB9C8, 0xB9CC, 0xB9D0, 0xBA74, 0xBC1C, 0xBC25, 0xBC84, 0xBCF4, 0xBCF6, 0xBD80, 0xBD84, 0xBE0C, 0xBE44, 0xBE54, 0xC0B4, 0xC0BC, 0xC0CC, 0xC0D0, 0xC0E4, 0xC138, 0xC218, 0xC21C, 0xC2A4, 0xC2DD, 0xC300, 0xC308, 0xC5FD, 0xC6B0, 0xC704, 0xC74C, 0xC774, 0xC790, 0xC794, 0xC871, 0xCC0C, 0xCC1C, 0xCD08, 0xCE58, 0xCE7C, 0xCF54, 0xD0A8, 0xD0C0, 0xD0D5, 0xD2B8, 0xD30C, 0xD53C, 0xD560, 0xD584, 0xD68C};
+    static const uint8_t koreanGlyphBitmaps[][32] = {
+        {0x00, 0x18, 0x7F, 0x18, 0x03, 0x98, 0x03, 0x18, 0x03, 0x18, 0x03, 0x18, 0x06, 0x1E, 0x0E, 0x18, 0x1C, 0x18, 0x38, 0x18, 0x70, 0x18, 0x60, 0x18, 0x00, 0x18, 0x00, 0x18, 0x00, 0x18, 0x00, 0x00},
+        {0x00, 0x18, 0x7F, 0x18, 0x03, 0x18, 0x03, 0x1E, 0x06, 0x18, 0x0C, 0x18, 0x38, 0x18, 0x60, 0x18, 0x00, 0x00, 0x1F, 0xF0, 0x00, 0x18, 0x1F, 0xF8, 0x18, 0x00, 0x18, 0x00, 0x1F, 0xF8, 0x00, 0x00},
+        {0x00, 0x6C, 0x7E, 0x6C, 0x07, 0x6C, 0x06, 0x6C, 0x06, 0x6C, 0x06, 0x6C, 0x0C, 0x7C, 0x0C, 0x6C, 0x18, 0x6C, 0x70, 0x6C, 0x60, 0x6C, 0x00, 0x6C, 0x00, 0x6C, 0x00, 0x6C, 0x00, 0x0C, 0x00, 0x00},
+        {0x00, 0x18, 0x7F, 0x18, 0x03, 0x98, 0x03, 0x18, 0x03, 0x18, 0x03, 0x18, 0x06, 0xF8, 0x0E, 0x18, 0x0C, 0x18, 0x18, 0x18, 0x70, 0x18, 0x60, 0x18, 0x00, 0x18, 0x00, 0x18, 0x00, 0x18, 0x00, 0x00},
+        {0x00, 0x18, 0x3F, 0x98, 0x03, 0x98, 0x03, 0xF8, 0x03, 0x18, 0x0E, 0xF8, 0x3C, 0x18, 0x70, 0x18, 0x00, 0x00, 0x0F, 0xF8, 0x00, 0x18, 0x0F, 0xF8, 0x0C, 0x00, 0x0C, 0x00, 0x0F, 0xFC, 0x00, 0x00},
+        {0x00, 0x00, 0x00, 0x08, 0x1F, 0x88, 0x01, 0x88, 0x01, 0xF8, 0x03, 0x08, 0x06, 0xF8, 0x0C, 0x08, 0x30, 0x08, 0x00, 0x00, 0x0C, 0x08, 0x0C, 0x08, 0x0F, 0xF8, 0x0C, 0x08, 0x07, 0xF8, 0x00, 0x00},
+        {0x00, 0x00, 0x00, 0x00, 0x3F, 0xF8, 0x00, 0x18, 0x00, 0x18, 0x00, 0x18, 0x00, 0x18, 0x03, 0x18, 0x03, 0x18, 0x03, 0x18, 0x03, 0x30, 0x03, 0x00, 0x03, 0x00, 0xFF, 0xFE, 0x00, 0x00, 0x00, 0x00},
+        {0x00, 0x18, 0x7F, 0x98, 0x01, 0x98, 0x01, 0x98, 0x01, 0x98, 0x01, 0x98, 0x01, 0x9E, 0x1D, 0x98, 0x1D, 0x98, 0x1C, 0x18, 0x1C, 0x18, 0xFF, 0xD8, 0x00, 0x18, 0x00, 0x18, 0x00, 0x18, 0x00, 0x00},
+        {0x00, 0x00, 0x3F, 0xF0, 0x00, 0x18, 0x00, 0x18, 0x00, 0x30, 0x00, 0x30, 0x00, 0x30, 0xFF, 0xFE, 0x03, 0x00, 0x03, 0x00, 0x03, 0x00, 0x03, 0x00, 0x03, 0x00, 0x03, 0x00, 0x03, 0x00, 0x00, 0x00},
+        {0x00, 0x00, 0x1F, 0xF0, 0x00, 0x18, 0x00, 0x18, 0x00, 0x10, 0x00, 0x30, 0xFF, 0xFE, 0x03, 0x00, 0x03, 0x00, 0x03, 0x00, 0x3F, 0xF0, 0x00, 0x38, 0x00, 0x38, 0x00, 0x38, 0x00, 0x18, 0x00, 0x00},
+        {0x00, 0x00, 0x3F, 0xF0, 0x00, 0x18, 0x00, 0x18, 0x00, 0x18, 0x00, 0x38, 0x00, 0x30, 0x00, 0x30, 0xFF, 0xFE, 0x00, 0x00, 0x38, 0x00, 0x38, 0x00, 0x38, 0x00, 0x38, 0x00, 0x1F, 0xF8, 0x00, 0x00},
+        {0x00, 0x18, 0x3F, 0x98, 0x01, 0x98, 0x01, 0x98, 0x03, 0x98, 0x03, 0x18, 0x07, 0x18, 0x06, 0x18, 0x0C, 0x18, 0x1C, 0x18, 0x70, 0x18, 0x60, 0x18, 0x00, 0x18, 0x00, 0x18, 0x00, 0x18, 0x00, 0x00},
+        {0x00, 0x18, 0x3F, 0x18, 0x03, 0x98, 0x03, 0x18, 0x07, 0x18, 0x0E, 0x18, 0x38, 0x18, 0x70, 0x18, 0x00, 0x00, 0x0F, 0xF8, 0x0C, 0x18, 0x0C, 0x18, 0x0C, 0x18, 0x0C, 0x18, 0x0F, 0xF8, 0x00, 0x00},
+        {0x00, 0x18, 0x7F, 0x98, 0x19, 0x98, 0x19, 0x98, 0x19, 0x98, 0x31, 0x98, 0x31, 0x9E, 0x73, 0x18, 0x63, 0x18, 0xC6, 0x18, 0x0E, 0x18, 0x0C, 0x18, 0x00, 0x18, 0x00, 0x18, 0x00, 0x18, 0x00, 0x00},
+        {0x00, 0x6C, 0x60, 0x6C, 0x70, 0x6C, 0x70, 0x6C, 0x70, 0x7C, 0x70, 0x6C, 0x3F, 0x6C, 0x00, 0x6C, 0x00, 0x00, 0x03, 0xF0, 0x0E, 0x18, 0x0C, 0x0C, 0x0C, 0x0C, 0x0E, 0x18, 0x03, 0xF0, 0x00, 0x00},
+        {0x00, 0x18, 0x3F, 0x98, 0x30, 0x18, 0x30, 0x1E, 0x30, 0x18, 0x30, 0x18, 0x1F, 0xD8, 0x00, 0x00, 0x1F, 0xF8, 0x03, 0x18, 0x1F, 0x18, 0x18, 0x18, 0x18, 0x18, 0x1F, 0x18, 0x00, 0x00, 0x00, 0x00},
+        {0x00, 0x6C, 0x7E, 0x6C, 0x60, 0x6C, 0x60, 0x6C, 0x60, 0x6C, 0x60, 0x6C, 0x60, 0x7C, 0x60, 0x6C, 0x60, 0x6C, 0x60, 0x6C, 0x7F, 0x6C, 0x00, 0x6C, 0x00, 0x6C, 0x00, 0x6C, 0x00, 0x0C, 0x00, 0x00},
+        {0x00, 0x18, 0x3F, 0x98, 0x30, 0x18, 0x30, 0x18, 0x30, 0xF8, 0x30, 0x18, 0x30, 0x18, 0x3F, 0xD8, 0x00, 0x18, 0x00, 0x00, 0x1F, 0xFC, 0x06, 0x30, 0x06, 0x30, 0x06, 0x30, 0x1F, 0xFC, 0x00, 0x00},
+        {0x00, 0x00, 0x1F, 0xF0, 0x18, 0x00, 0x18, 0x00, 0x18, 0x00, 0x1F, 0xF8, 0x03, 0x80, 0x03, 0x80, 0xFF, 0xFE, 0x00, 0x00, 0x00, 0x00, 0x18, 0x00, 0x38, 0x00, 0x18, 0x00, 0x1F, 0xF8, 0x00, 0x00},
+        {0x00, 0x00, 0x1F, 0xF0, 0x18, 0x00, 0x18, 0x00, 0x18, 0x00, 0x1F, 0xF8, 0x03, 0x80, 0x03, 0x80, 0xFF, 0xFE, 0x00, 0x00, 0x0F, 0xE0, 0x18, 0x30, 0x30, 0x18, 0x18, 0x30, 0x0F, 0xE0, 0x00, 0x00},
+        {0x00, 0x00, 0x3F, 0xF8, 0x30, 0x00, 0x30, 0x00, 0x30, 0x00, 0x30, 0x00, 0x1F, 0xF8, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFE, 0x03, 0x80, 0x03, 0x80, 0x03, 0x80, 0x03, 0x80, 0x01, 0x80, 0x00, 0x00},
+        {0x00, 0x18, 0x3F, 0x98, 0x30, 0x18, 0x30, 0x18, 0x30, 0x18, 0x30, 0x18, 0x3F, 0x98, 0x00, 0x18, 0x00, 0x18, 0xFF, 0xF8, 0x06, 0x18, 0x06, 0x18, 0x06, 0x18, 0x06, 0x18, 0x06, 0x18, 0x00, 0x00},
+        {0x00, 0x00, 0x00, 0x00, 0x3F, 0xF8, 0x30, 0x00, 0x30, 0x00, 0x30, 0x00, 0x30, 0x00, 0x30, 0x00, 0x1F, 0xF8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFE, 0x00, 0x00, 0x00, 0x00},
+        {0x00, 0x18, 0x7B, 0xD8, 0x66, 0x18, 0x66, 0x18, 0x66, 0x78, 0x66, 0x18, 0x62, 0x18, 0x7F, 0xF8, 0x00, 0x18, 0x00, 0x00, 0x1F, 0xF8, 0x00, 0x18, 0x00, 0x18, 0x00, 0x18, 0x00, 0x18, 0x00, 0x00},
+        {0x00, 0x18, 0x7F, 0x18, 0x03, 0x18, 0x03, 0x18, 0x03, 0x18, 0x7F, 0x18, 0x60, 0x1E, 0x60, 0x18, 0x60, 0x18, 0x60, 0x18, 0x7F, 0xD8, 0x00, 0x18, 0x00, 0x18, 0x00, 0x18, 0x00, 0x18, 0x00, 0x00},
+        {0x00, 0x6C, 0x7E, 0x6C, 0x06, 0x6C, 0x06, 0x6C, 0x06, 0x6C, 0x7E, 0x6C, 0x60, 0x7C, 0x60, 0x6C, 0x60, 0x6C, 0x61, 0x6C, 0x7F, 0x6C, 0x00, 0x6C, 0x00, 0x6C, 0x00, 0x6C, 0x00, 0x0C, 0x00, 0x00},
+        {0x00, 0x18, 0x7F, 0x18, 0x03, 0x18, 0x03, 0x18, 0x03, 0x18, 0x3F, 0x78, 0x60, 0x18, 0x60, 0x18, 0x60, 0x18, 0x60, 0x18, 0x3F, 0x98, 0x00, 0x18, 0x00, 0x18, 0x00, 0x18, 0x00, 0x18, 0x00, 0x00},
+        {0x00, 0x00, 0x00, 0x00, 0x1F, 0xF0, 0x00, 0x38, 0x00, 0x38, 0x1F, 0xF0, 0x38, 0x00, 0x38, 0x00, 0x38, 0x00, 0x1F, 0xF8, 0x03, 0x80, 0x03, 0x80, 0x03, 0x80, 0xFF, 0xFE, 0x00, 0x00, 0x00, 0x00},
+        {0x00, 0x00, 0x00, 0x18, 0x3F, 0x98, 0x31, 0x98, 0x31, 0x98, 0x31, 0x98, 0x31, 0x9E, 0x31, 0x98, 0x31, 0x98, 0x31, 0x98, 0x3F, 0x98, 0x00, 0x18, 0x00, 0x18, 0x00, 0x18, 0x00, 0x18, 0x00, 0x00},
+        {0x00, 0x00, 0x00, 0x18, 0x1F, 0x98, 0x31, 0x98, 0x31, 0x98, 0x31, 0x98, 0x31, 0x9E, 0x31, 0x98, 0x1F, 0x98, 0x00, 0x18, 0x0C, 0x18, 0x0C, 0x00, 0x0C, 0x00, 0x0C, 0x00, 0x0F, 0xF8, 0x00, 0x00},
+        {0x3F, 0x18, 0x61, 0x98, 0x61, 0x98, 0x61, 0x9E, 0x61, 0x98, 0x61, 0x98, 0x3F, 0x18, 0x00, 0x18, 0x00, 0x00, 0x1F, 0xF0, 0x00, 0x18, 0x1F, 0xF8, 0x18, 0x00, 0x18, 0x00, 0x1F, 0xF8, 0x00, 0x00},
+        {0x00, 0x18, 0x3F, 0x98, 0x71, 0x98, 0x71, 0xF8, 0x71, 0x98, 0x71, 0x98, 0x71, 0xF8, 0x71, 0x98, 0x3F, 0x98, 0x00, 0x18, 0x0C, 0x18, 0x0C, 0x00, 0x0C, 0x00, 0x0C, 0x00, 0x0F, 0xFC, 0x00, 0x00},
+        {0x00, 0x00, 0x00, 0x18, 0x31, 0x98, 0x31, 0x98, 0x3F, 0x9E, 0x31, 0x98, 0x31, 0x98, 0x3F, 0x98, 0x00, 0x00, 0x0F, 0xF8, 0x00, 0x18, 0x0F, 0xF8, 0x0C, 0x00, 0x0C, 0x00, 0x0F, 0xF8, 0x00, 0x00},
+        {0x00, 0x18, 0x61, 0x98, 0x61, 0x98, 0x61, 0x98, 0x7F, 0x9E, 0x61, 0x98, 0x61, 0x98, 0x3F, 0x18, 0x00, 0x00, 0x18, 0x18, 0x18, 0x18, 0x1F, 0xF8, 0x18, 0x18, 0x18, 0x18, 0x1F, 0xF0, 0x00, 0x00},
+        {0x00, 0x18, 0x61, 0x98, 0x61, 0x98, 0x61, 0x98, 0x61, 0x98, 0x7F, 0xF8, 0x61, 0x98, 0x61, 0x98, 0x61, 0x98, 0x61, 0x98, 0x3F, 0x98, 0x00, 0x18, 0x00, 0x18, 0x00, 0x18, 0x00, 0x18, 0x00, 0x00},
+        {0x00, 0x00, 0x00, 0x00, 0x30, 0x18, 0x30, 0x18, 0x30, 0x18, 0x3F, 0xF8, 0x30, 0x18, 0x30, 0x18, 0x30, 0x18, 0x1F, 0xF0, 0x03, 0x80, 0x03, 0x80, 0x03, 0x80, 0xFF, 0xFE, 0x00, 0x00, 0x00, 0x00},
+        {0x00, 0x00, 0x18, 0x30, 0x18, 0x30, 0x1F, 0xF0, 0x18, 0x30, 0x1F, 0xF0, 0x03, 0x80, 0x03, 0x80, 0xFF, 0xFE, 0x00, 0x00, 0x3F, 0xF8, 0x06, 0x18, 0x06, 0x18, 0x06, 0x18, 0x02, 0x18, 0x00, 0x00},
+        {0x00, 0x00, 0x30, 0x18, 0x30, 0x18, 0x3F, 0xF8, 0x30, 0x18, 0x30, 0x18, 0x1F, 0xF0, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFE, 0x03, 0x80, 0x03, 0x80, 0x03, 0x80, 0x03, 0x80, 0x03, 0x80, 0x00, 0x00},
+        {0x00, 0x00, 0x18, 0x18, 0x18, 0x18, 0x1F, 0xF8, 0x18, 0x18, 0x18, 0x18, 0x0F, 0xF0, 0x00, 0x00, 0x7F, 0xFE, 0x01, 0x80, 0x01, 0x80, 0x19, 0x80, 0x18, 0x00, 0x18, 0x00, 0x1F, 0xF8, 0x00, 0x00},
+        {0x00, 0x00, 0x00, 0x00, 0x30, 0x18, 0x30, 0x18, 0x30, 0x18, 0x3F, 0xF8, 0x30, 0x18, 0x30, 0x18, 0x30, 0x18, 0x1F, 0xF0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFE, 0x00, 0x00, 0x00, 0x00},
+        {0x00, 0x18, 0x71, 0x98, 0x71, 0x98, 0x71, 0x98, 0x71, 0x98, 0x7F, 0x98, 0x71, 0x98, 0x71, 0x98, 0x71, 0x98, 0x71, 0x98, 0x3F, 0x98, 0x00, 0x18, 0x00, 0x18, 0x00, 0x18, 0x00, 0x18, 0x00, 0x00},
+        {0x00, 0x18, 0x71, 0x98, 0x71, 0x98, 0x71, 0x98, 0x7F, 0x98, 0x71, 0x98, 0x71, 0x98, 0x3F, 0x98, 0x00, 0x18, 0x00, 0x00, 0x0F, 0xF8, 0x0C, 0x18, 0x0C, 0x18, 0x0C, 0x18, 0x0F, 0xF8, 0x00, 0x00},
+        {0x00, 0x18, 0x0C, 0x18, 0x0C, 0x18, 0x0C, 0x1E, 0x1E, 0x18, 0x1E, 0x18, 0x73, 0x98, 0x61, 0x98, 0x00, 0x00, 0x1F, 0xF8, 0x00, 0x18, 0x1F, 0xF8, 0x18, 0x00, 0x18, 0x00, 0x1F, 0xF8, 0x00, 0x00},
+        {0x00, 0x00, 0x00, 0x18, 0x06, 0x18, 0x06, 0x18, 0x04, 0x18, 0x0E, 0x1E, 0x0B, 0x98, 0x38, 0xD8, 0x20, 0x18, 0x00, 0x00, 0x0F, 0xF8, 0x0C, 0x18, 0x0C, 0x18, 0x0C, 0x18, 0x0F, 0xF8, 0x00, 0x00},
+        {0x00, 0x6C, 0x0C, 0x6C, 0x0C, 0x6C, 0x1C, 0x6C, 0x1C, 0x7C, 0x1C, 0x6C, 0x37, 0x6C, 0x63, 0x6C, 0x40, 0x6C, 0x00, 0x6C, 0x0C, 0x6C, 0x0C, 0x00, 0x0C, 0x00, 0x0C, 0x00, 0x0F, 0xFC, 0x00, 0x00},
+        {0x00, 0x6C, 0x0C, 0x6C, 0x0C, 0x6C, 0x1C, 0x7C, 0x1C, 0x6C, 0x37, 0x6C, 0x73, 0x6C, 0x40, 0x6C, 0x00, 0x00, 0x0F, 0xFC, 0x00, 0x0C, 0x0F, 0xFC, 0x0C, 0x00, 0x0C, 0x00, 0x0F, 0xFC, 0x00, 0x00},
+        {0x00, 0x18, 0x0C, 0x18, 0x0C, 0x18, 0x0C, 0x18, 0x0C, 0x1E, 0x0C, 0x18, 0x1E, 0x18, 0x1E, 0x18, 0x33, 0x9E, 0x61, 0x98, 0x40, 0x18, 0x00, 0x18, 0x00, 0x18, 0x00, 0x18, 0x00, 0x18, 0x00, 0x00},
+        {0x00, 0x00, 0x00, 0x6C, 0x0C, 0x6C, 0x0C, 0x6C, 0x0C, 0x6C, 0x0C, 0x6C, 0x0D, 0xEC, 0x0C, 0x6C, 0x1E, 0x6C, 0x1E, 0x6C, 0x33, 0x6C, 0x21, 0x6C, 0x00, 0x6C, 0x00, 0x6C, 0x00, 0x0C, 0x00, 0x00},
+        {0x00, 0x00, 0x01, 0x80, 0x03, 0x80, 0x03, 0x80, 0x06, 0xC0, 0x1C, 0x70, 0x70, 0x1C, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFE, 0x03, 0x80, 0x03, 0x80, 0x03, 0x80, 0x03, 0x80, 0x03, 0x00, 0x00, 0x00},
+        {0x00, 0x00, 0x03, 0x00, 0x03, 0x80, 0x03, 0x80, 0x06, 0xE0, 0x1C, 0x70, 0x30, 0x18, 0x00, 0x00, 0xFF, 0xFE, 0x01, 0x80, 0x31, 0x80, 0x31, 0x80, 0x30, 0x00, 0x30, 0x00, 0x1F, 0xF8, 0x00, 0x00},
+        {0x00, 0x00, 0x00, 0x00, 0x03, 0x80, 0x03, 0x80, 0x03, 0x80, 0x03, 0x80, 0x06, 0xC0, 0x0C, 0x60, 0x38, 0x38, 0x60, 0x0C, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFE, 0x00, 0x00, 0x00, 0x00},
+        {0x00, 0x00, 0x00, 0x18, 0x06, 0x18, 0x06, 0x18, 0x06, 0x18, 0x06, 0x18, 0x0D, 0x98, 0x18, 0xD8, 0x30, 0x18, 0x00, 0x00, 0x0F, 0xF8, 0x00, 0x18, 0x00, 0x18, 0x00, 0x18, 0x00, 0x18, 0x00, 0x00},
+        {0x00, 0x00, 0x00, 0x30, 0x13, 0x30, 0x13, 0x30, 0x33, 0x3C, 0x3B, 0x30, 0x6F, 0xB0, 0xCC, 0xF0, 0x08, 0x30, 0x00, 0x00, 0x1F, 0xF0, 0x00, 0x30, 0x1F, 0xF0, 0x18, 0x00, 0x1F, 0xF0, 0x00, 0x00},
+        {0x00, 0x0C, 0x0C, 0x8C, 0x0C, 0x8C, 0x19, 0x8C, 0x1D, 0x8F, 0x3F, 0xCC, 0x37, 0xEC, 0x66, 0x6C, 0x04, 0x0C, 0x00, 0x00, 0x0F, 0xFC, 0x0C, 0x0C, 0x0C, 0x0C, 0x0C, 0x0C, 0x0F, 0xFC, 0x00, 0x00},
+        {0x00, 0x00, 0x00, 0x08, 0x0F, 0x08, 0x11, 0xF8, 0x30, 0x88, 0x30, 0x88, 0x11, 0xF8, 0x0F, 0x08, 0x00, 0x00, 0x0C, 0x08, 0x0C, 0x08, 0x0F, 0xF8, 0x0C, 0x08, 0x0C, 0x08, 0x07, 0xF8, 0x00, 0x00},
+        {0x00, 0x00, 0x0F, 0xE0, 0x1C, 0x70, 0x30, 0x18, 0x30, 0x18, 0x1C, 0x70, 0x0F, 0xE0, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFE, 0x03, 0x80, 0x03, 0x80, 0x03, 0x80, 0x03, 0x80, 0x03, 0x80, 0x00, 0x00},
+        {0x00, 0x18, 0x1F, 0x18, 0x31, 0x98, 0x71, 0x98, 0x71, 0x98, 0x31, 0x98, 0x1F, 0x18, 0x00, 0x18, 0x00, 0x18, 0xFF, 0xF8, 0x06, 0x18, 0x06, 0x18, 0x06, 0x18, 0x06, 0x18, 0x06, 0x18, 0x00, 0x00},
+        {0x00, 0x00, 0x0F, 0xE0, 0x1C, 0x70, 0x38, 0x38, 0x38, 0x38, 0x1C, 0x70, 0x0F, 0xE0, 0x00, 0x00, 0xFF, 0xFE, 0x00, 0x00, 0x1F, 0xF0, 0x38, 0x38, 0x38, 0x38, 0x38, 0x38, 0x1F, 0xF0, 0x00, 0x00},
+        {0x00, 0x18, 0x1E, 0x18, 0x33, 0x18, 0x31, 0x98, 0x61, 0x98, 0x61, 0x98, 0x61, 0x98, 0x61, 0x98, 0x31, 0x98, 0x33, 0x18, 0x1E, 0x18, 0x00, 0x18, 0x00, 0x18, 0x00, 0x18, 0x00, 0x18, 0x00, 0x00},
+        {0x00, 0x18, 0x7F, 0x18, 0x03, 0x18, 0x03, 0x18, 0x07, 0x18, 0x06, 0x18, 0x0E, 0x1E, 0x1E, 0x18, 0x33, 0x18, 0x61, 0x98, 0xC0, 0xD8, 0x00, 0x18, 0x00, 0x18, 0x00, 0x18, 0x00, 0x18, 0x00, 0x00},
+        {0x00, 0x18, 0x7F, 0x18, 0x03, 0x18, 0x03, 0x18, 0x06, 0x18, 0x0E, 0x1E, 0x1B, 0x18, 0x31, 0x98, 0x60, 0xD8, 0x00, 0x18, 0x18, 0x18, 0x18, 0x00, 0x18, 0x00, 0x18, 0x00, 0x1F, 0xF8, 0x00, 0x00},
+        {0x00, 0x00, 0x0F, 0xF0, 0x00, 0x70, 0x01, 0xC0, 0x0F, 0xF0, 0x38, 0x1C, 0x01, 0x80, 0x01, 0x80, 0x7F, 0xFE, 0x00, 0x00, 0x1F, 0xF8, 0x00, 0x18, 0x00, 0x18, 0x00, 0x18, 0x00, 0x18, 0x00, 0x00},
+        {0x00, 0x0C, 0x3F, 0xCC, 0x0C, 0xCC, 0x0C, 0xCC, 0x0C, 0xCC, 0x18, 0xCC, 0x1D, 0xCC, 0x3F, 0xCC, 0x77, 0xEC, 0x67, 0x3C, 0x06, 0x0C, 0x0C, 0x0C, 0x00, 0x0C, 0x00, 0x0C, 0x00, 0x0C, 0x00, 0x00},
+        {0x00, 0x18, 0x7F, 0x98, 0x19, 0x98, 0x19, 0x98, 0x3F, 0x98, 0x6F, 0xD8, 0x4E, 0x78, 0x0C, 0x18, 0x00, 0x18, 0x00, 0x00, 0x0F, 0xF8, 0x0C, 0x18, 0x0C, 0x18, 0x0C, 0x18, 0x0F, 0xF8, 0x00, 0x00},
+        {0x00, 0x00, 0x00, 0x00, 0x07, 0xC0, 0x00, 0x00, 0x1F, 0xF0, 0x00, 0x60, 0x00, 0xC0, 0x07, 0xC0, 0x1E, 0x70, 0x30, 0x1C, 0x03, 0x80, 0x03, 0x80, 0x03, 0x80, 0xFF, 0xFE, 0x00, 0x00, 0x00, 0x00},
+        {0x00, 0x18, 0x1F, 0x18, 0x00, 0x18, 0x7F, 0x18, 0x03, 0x18, 0x03, 0x18, 0x07, 0x18, 0x06, 0x18, 0x0F, 0x18, 0x1B, 0x98, 0x70, 0xD8, 0x60, 0x18, 0x00, 0x18, 0x00, 0x18, 0x00, 0x18, 0x00, 0x00},
+        {0x00, 0x00, 0x00, 0x18, 0x3F, 0x98, 0x01, 0x98, 0x01, 0x1E, 0x3F, 0x18, 0x06, 0x18, 0x0C, 0x18, 0x30, 0x18, 0x00, 0x00, 0x0F, 0xF8, 0x00, 0x18, 0x0F, 0xF8, 0x0C, 0x00, 0x0F, 0xF8, 0x00, 0x00},
+        {0x00, 0x00, 0x00, 0x00, 0x3F, 0xF8, 0x00, 0x18, 0x00, 0x18, 0x00, 0x18, 0x3F, 0xF8, 0x00, 0x18, 0x00, 0x18, 0x03, 0x38, 0x03, 0x30, 0x03, 0x00, 0x03, 0x00, 0xFF, 0xFE, 0x00, 0x00, 0x00, 0x00},
+        {0x00, 0x18, 0x3F, 0x98, 0x01, 0x98, 0x03, 0x18, 0x7F, 0x18, 0x06, 0x18, 0x0C, 0x18, 0x38, 0x18, 0x60, 0x18, 0x00, 0x18, 0x0C, 0x18, 0x0C, 0x00, 0x0C, 0x00, 0x0C, 0x00, 0x0F, 0xFC, 0x00, 0x00},
+        {0x00, 0x18, 0x7F, 0x98, 0x60, 0x18, 0x60, 0x18, 0x60, 0x18, 0x7F, 0x18, 0x60, 0x1E, 0x60, 0x18, 0x60, 0x18, 0x60, 0x18, 0x7F, 0xD8, 0x00, 0x18, 0x00, 0x18, 0x00, 0x18, 0x00, 0x18, 0x00, 0x00},
+        {0x00, 0x18, 0x3F, 0x18, 0x70, 0x18, 0x60, 0x18, 0x7F, 0x1E, 0x60, 0x18, 0x70, 0x18, 0x3F, 0xD8, 0x00, 0x18, 0x07, 0xE0, 0x0C, 0x30, 0x18, 0x18, 0x18, 0x18, 0x0C, 0x30, 0x07, 0xE0, 0x00, 0x00},
+        {0x00, 0x00, 0x00, 0x00, 0x1F, 0xF8, 0x18, 0x00, 0x18, 0x00, 0x1F, 0xF8, 0x18, 0x00, 0x18, 0x00, 0x1F, 0xF8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x7F, 0xFE, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+        {0x00, 0x18, 0x7F, 0x98, 0x33, 0x18, 0x33, 0x18, 0x33, 0x18, 0x33, 0x18, 0x33, 0x1E, 0x33, 0x18, 0x33, 0x18, 0x33, 0x18, 0xFF, 0xD8, 0x00, 0x18, 0x00, 0x18, 0x00, 0x18, 0x00, 0x18, 0x00, 0x00},
+        {0x00, 0x18, 0x7F, 0xD8, 0x33, 0x18, 0x33, 0x18, 0x33, 0x18, 0x33, 0x18, 0x33, 0x18, 0x33, 0x18, 0x33, 0x18, 0x33, 0x98, 0x7F, 0xF8, 0x00, 0x18, 0x00, 0x18, 0x00, 0x18, 0x00, 0x18, 0x00, 0x00},
+        {0x1F, 0x18, 0x00, 0x18, 0x7F, 0xD8, 0x00, 0x18, 0x1F, 0x1E, 0x33, 0x98, 0x31, 0x98, 0x33, 0x98, 0x1F, 0x18, 0x00, 0x00, 0x1F, 0xF8, 0x00, 0x18, 0x1F, 0xF8, 0x18, 0x00, 0x1F, 0xF8, 0x00, 0x00},
+        {0x1E, 0x6C, 0x00, 0x6C, 0x7F, 0x6C, 0x00, 0x6C, 0x1E, 0x7C, 0x36, 0x6C, 0x63, 0x6C, 0x36, 0x6C, 0x1E, 0x6C, 0x00, 0x00, 0x0F, 0xFC, 0x0C, 0x0C, 0x0C, 0x0C, 0x0C, 0x0C, 0x0F, 0xFC, 0x00, 0x00},
+        {0x00, 0x18, 0x1F, 0x18, 0x00, 0x18, 0x7F, 0xD8, 0x00, 0x18, 0x1F, 0x18, 0x31, 0x98, 0x31, 0x98, 0x1F, 0x18, 0x06, 0x18, 0x06, 0x18, 0xFF, 0xF8, 0x00, 0x18, 0x00, 0x18, 0x00, 0x18, 0x00, 0x00},
+    };
+    ;
 
-void resetDice() {
-    diceState = DiceState::READY;
-    diceFace = 1;
-    diceAccelerations = 0;
-    diceLastTickMs = 0;
-    diceResultAtMs = 0;
-    diceTickIntervalMs = 220;
-}
+    // Compact 12x12 Hangul glyphs for the four-item CHOICE list and rolling caption.
+    static const uint16_t choiceGlyphCodes[] = {0xAC00, 0xAC08, 0xADFC, 0xAE30, 0xB450, 0xB4A4, 0xB798, 0xB85C, 0xB9D0, 0xC0B4, 0xD560};
+    static const uint8_t choiceGlyphBitmaps[][24] = {
+        {0x7C, 0xC0, 0x04, 0xC0, 0x0C, 0xC0, 0x0C, 0xC0, 0x18, 0xE0, 0x18, 0xC0, 0x70, 0xC0, 0x40, 0xC0, 0x00, 0xC0, 0x00, 0xC0, 0x00, 0xC0, 0x00, 0x00},
+        {0x7C, 0xC0, 0x0C, 0xC0, 0x0C, 0xE0, 0x18, 0xC0, 0x70, 0xC0, 0x40, 0x00, 0x3F, 0x80, 0x00, 0xC0, 0x3F, 0x80, 0x30, 0x00, 0x3F, 0xC0, 0x00, 0x00},
+        {0x3F, 0x80, 0x00, 0xC0, 0x00, 0x80, 0x00, 0x80, 0x00, 0x80, 0xFF, 0xE0, 0x00, 0x00, 0x20, 0x00, 0x20, 0x00, 0x20, 0x00, 0x3F, 0xC0, 0x00, 0x00},
+        {0x7E, 0xC0, 0x06, 0xC0, 0x04, 0xC0, 0x0C, 0xC0, 0x0C, 0xC0, 0x18, 0xC0, 0x30, 0xC0, 0x60, 0xC0, 0x00, 0xC0, 0x00, 0xC0, 0x00, 0xC0, 0x00, 0x00},
+        {0x3F, 0xC0, 0x20, 0x00, 0x20, 0x00, 0x20, 0x00, 0x3F, 0xC0, 0x00, 0x00, 0xFF, 0xE0, 0x04, 0x00, 0x04, 0x00, 0x04, 0x00, 0x04, 0x00, 0x00, 0x00},
+        {0x7E, 0xC0, 0x60, 0xC0, 0x60, 0xC0, 0x60, 0xC0, 0x7E, 0xC0, 0x00, 0xC0, 0xFF, 0xC0, 0x18, 0xC0, 0x18, 0xC0, 0x18, 0xC0, 0x18, 0xC0, 0x00, 0x00},
+        {0x79, 0x60, 0x09, 0x60, 0x09, 0x60, 0x79, 0x60, 0x41, 0xE0, 0x41, 0x60, 0x41, 0x60, 0x7F, 0x60, 0x01, 0x60, 0x01, 0x60, 0x01, 0x60, 0x00, 0x00},
+        {0x00, 0x00, 0x3F, 0x80, 0x00, 0x80, 0x3F, 0x80, 0x20, 0x00, 0x20, 0x00, 0x3F, 0xC0, 0x04, 0x00, 0x04, 0x00, 0xFF, 0xE0, 0x00, 0x00, 0x00, 0x00},
+        {0x7C, 0xC0, 0x66, 0xC0, 0x66, 0xE0, 0x66, 0xC0, 0x7C, 0xC0, 0x00, 0x00, 0x3F, 0x80, 0x00, 0xC0, 0x3F, 0x80, 0x30, 0x00, 0x3F, 0xC0, 0x00, 0x00},
+        {0x18, 0xC0, 0x18, 0xC0, 0x38, 0xE0, 0x6C, 0xC0, 0xC6, 0xC0, 0x00, 0x00, 0x3F, 0x80, 0x00, 0xC0, 0x3F, 0x80, 0x30, 0x00, 0x3F, 0xC0, 0x00, 0x00},
+        {0x3C, 0xC0, 0x00, 0xC0, 0xFE, 0xE0, 0x24, 0xC0, 0x3C, 0xC0, 0x00, 0x00, 0x3F, 0x80, 0x00, 0xC0, 0x3F, 0x80, 0x30, 0x00, 0x3F, 0xC0, 0x00, 0x00},
+    };
 
-void resetChoice() {
-    choiceState = ChoiceState::READY;
-    choicePreviewYes = true;
-    choiceResultYes = false;
-    choiceStartedMs = 0;
-    choiceLastFlipMs = 0;
-}
+    // Additional 12x12 Hangul glyphs used by the animated choice result text.
+    // Each glyph is packed as two bytes per row for Adafruit_GFX drawBitmap().
+    static const uint16_t choiceExtraGlyphCodes[] = {
+        0xACE0, 0xB9CC, 0xBCF4, 0xC0AC, 0xC790,
+        0xC788, 0xC9C0, 0xD558, 0xD574, 0xD788,
+        0xAE4C, 0xB098, 0xB204, 0xB2F4, 0xB974,
+        0xBB34, 0xBC30, 0xC138, 0xC544, 0xC5B4,
+        0xC694, 0xCA50, 0xD0A4, 0xD30C,
+        0xC9D1, 0xC5D0, 0xB3C8, 0xAEF4, 0xC57C, // added result-message syllables
+        0xC774, 0xB3D9, 0xC120, 0xD0DD // menu footer glyphs
+    };
+    static const uint8_t choiceExtraGlyphBitmaps[][24] = {
+        {0x00, 0x00, 0x3F, 0xC0, 0x00, 0xC0, 0x00, 0xC0, 0x00, 0xC0, 0x0C, 0xC0, 0x0C, 0xC0, 0x0C, 0x80, 0x0C, 0x00, 0xFF, 0xE0, 0x00, 0x00, 0x00, 0x00},
+        {0x7C, 0x80, 0x66, 0xC0, 0x66, 0xC0, 0x66, 0xC0, 0x66, 0xE0, 0x7C, 0xC0, 0x00, 0xC0, 0x30, 0x80, 0x30, 0x00, 0x30, 0x00, 0x3F, 0xC0, 0x00, 0x00},
+        {0x00, 0x00, 0x20, 0xC0, 0x20, 0xC0, 0x3F, 0xC0, 0x20, 0xC0, 0x20, 0xC0, 0x3F, 0x80, 0x04, 0x00, 0x04, 0x00, 0xFF, 0xE0, 0x00, 0x00, 0x00, 0x00},
+        {0x18, 0x80, 0x18, 0xC0, 0x18, 0xC0, 0x18, 0xC0, 0x38, 0xE0, 0x2C, 0xC0, 0x64, 0xC0, 0xC6, 0xC0, 0x00, 0xC0, 0x00, 0xC0, 0x00, 0x80, 0x00, 0x00},
+        {0x7C, 0xC0, 0x0C, 0xC0, 0x0C, 0xC0, 0x18, 0xC0, 0x18, 0xE0, 0x3C, 0xC0, 0x66, 0xC0, 0xC2, 0xC0, 0x00, 0xC0, 0x00, 0xC0, 0x00, 0xC0, 0x00, 0x00},
+        {0x38, 0xC0, 0x64, 0xC0, 0x46, 0xC0, 0x46, 0xC0, 0x64, 0xC0, 0x3C, 0xC0, 0x00, 0x00, 0x18, 0x80, 0x19, 0x80, 0x3F, 0xC0, 0x26, 0x60, 0x00, 0x00},
+        {0x7C, 0xC0, 0x04, 0xC0, 0x0C, 0xC0, 0x0C, 0xC0, 0x18, 0xC0, 0x3C, 0xC0, 0x66, 0xC0, 0x43, 0xC0, 0x00, 0xC0, 0x00, 0xC0, 0x00, 0xC0, 0x00, 0x00},
+        {0x3C, 0x80, 0x00, 0xC0, 0xFE, 0xC0, 0x00, 0xC0, 0x3C, 0xE0, 0x66, 0xC0, 0x66, 0xC0, 0x64, 0xC0, 0x3C, 0xC0, 0x00, 0xC0, 0x00, 0x80, 0x00, 0x00},
+        {0x39, 0x60, 0x01, 0x60, 0xFF, 0x60, 0x01, 0x60, 0x39, 0xE0, 0x6D, 0x60, 0x45, 0x60, 0x6D, 0x60, 0x39, 0x60, 0x01, 0x60, 0x01, 0x60, 0x00, 0x00},
+        {0x3C, 0xC0, 0x00, 0xC0, 0x7F, 0xC0, 0x00, 0xC0, 0x3C, 0xC0, 0x26, 0xC0, 0x66, 0xC0, 0x26, 0xC0, 0x3C, 0xC0, 0x00, 0xC0, 0x00, 0xC0, 0x00, 0x00},
+        {0x00, 0x00, 0x3F, 0x40, 0x1B, 0x40, 0x1B, 0x40, 0x1B, 0x70, 0x12, 0x40, 0x36, 0x40, 0x66, 0x40, 0x0C, 0x40, 0x00, 0x40, 0x00, 0x40, 0x00, 0x00},
+        {0x00, 0x00, 0x20, 0x40, 0x20, 0x40, 0x20, 0x40, 0x20, 0x70, 0x20, 0x40, 0x20, 0x40, 0x3F, 0x40, 0x00, 0x40, 0x00, 0x40, 0x00, 0x40, 0x00, 0x00},
+        {0x00, 0x00, 0x10, 0x00, 0x10, 0x00, 0x10, 0x00, 0x10, 0x00, 0x1F, 0xC0, 0x00, 0x00, 0x7F, 0xF0, 0x02, 0x00, 0x02, 0x00, 0x02, 0x00, 0x02, 0x00},
+        {0x00, 0x00, 0x3E, 0x40, 0x20, 0x40, 0x20, 0x70, 0x20, 0x40, 0x20, 0x40, 0x3F, 0x40, 0x00, 0x00, 0x1F, 0xC0, 0x10, 0x40, 0x10, 0x40, 0x1F, 0xC0},
+        {0x00, 0x00, 0x1F, 0xC0, 0x00, 0x40, 0x1F, 0xC0, 0x10, 0x00, 0x10, 0x00, 0x1F, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x7F, 0xF0, 0x00, 0x00, 0x00, 0x00},
+        {0x00, 0x00, 0x1F, 0xC0, 0x10, 0x40, 0x10, 0x40, 0x10, 0x40, 0x1F, 0xC0, 0x00, 0x00, 0x7F, 0xF0, 0x02, 0x00, 0x02, 0x00, 0x02, 0x00, 0x02, 0x00},
+        {0x00, 0x00, 0x25, 0x20, 0x25, 0xA0, 0x25, 0xA0, 0x3D, 0xE0, 0x25, 0xA0, 0x25, 0xA0, 0x3D, 0xA0, 0x01, 0xA0, 0x01, 0xA0, 0x01, 0x20, 0x00, 0x00},
+        {0x00, 0x00, 0x09, 0xA0, 0x19, 0xA0, 0x19, 0xA0, 0x1B, 0xA0, 0x1D, 0xA0, 0x35, 0xA0, 0x67, 0xA0, 0x01, 0xA0, 0x01, 0xA0, 0x01, 0xA0, 0x00, 0x00},
+        {0x38, 0xC0, 0x6C, 0xC0, 0x46, 0xC0, 0x46, 0xC0, 0x46, 0xE0, 0x46, 0xC0, 0x6C, 0xC0, 0x38, 0xC0, 0x00, 0xC0, 0x00, 0xC0, 0x00, 0xC0, 0x00, 0x00},
+        {0x00, 0x00, 0x1C, 0x60, 0x36, 0x60, 0x22, 0x60, 0x23, 0xE0, 0x22, 0x60, 0x22, 0x60, 0x36, 0x60, 0x1C, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x00},
+        {0x00, 0x00, 0x0F, 0x80, 0x18, 0xC0, 0x10, 0x40, 0x10, 0x40, 0x18, 0xC0, 0x0F, 0x80, 0x08, 0x80, 0x08, 0x80, 0x7F, 0xF0, 0x00, 0x00, 0x00, 0x00},
+        {0x00, 0x00, 0x3F, 0xA0, 0x12, 0x20, 0x12, 0xE0, 0x13, 0x20, 0x3F, 0x20, 0x6D, 0xA0, 0x00, 0x20, 0x18, 0x20, 0x18, 0x00, 0x18, 0x00, 0x1F, 0xE0},
+        {0x00, 0x00, 0x3E, 0x60, 0x02, 0x60, 0x02, 0x60, 0x3E, 0x60, 0x06, 0x60, 0x0C, 0x60, 0x18, 0x60, 0x30, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x00},
+        {0x00, 0x00, 0x3F, 0x40, 0x16, 0x40, 0x16, 0x40, 0x16, 0x70, 0x16, 0x40, 0x16, 0x40, 0x7F, 0x40, 0x00, 0x40, 0x00, 0x40, 0x00, 0x40, 0x00, 0x00},
+        {0x7C, 0xC0, 0x0C, 0xC0, 0x0C, 0xC0, 0x1C, 0xC0, 0x36, 0xC0, 0x62, 0xC0, 0x00, 0x00, 0x10, 0xC0, 0x1F, 0xC0, 0x10, 0xC0, 0x1F, 0xC0, 0x00, 0x00},
+        {0x39, 0x60, 0x69, 0x60, 0x4D, 0x60, 0xCF, 0x60, 0xCD, 0x60, 0x4D, 0x60, 0x69, 0x60, 0x31, 0x60, 0x01, 0x60, 0x01, 0x60, 0x01, 0x60, 0x00, 0x00},
+        {0x3F, 0x80, 0x30, 0x00, 0x20, 0x00, 0x3F, 0xC0, 0x04, 0x00, 0xFF, 0xE0, 0x00, 0x00, 0x20, 0x00, 0x20, 0x00, 0x20, 0x00, 0x3F, 0xC0, 0x00, 0x00},
+        {0x7E, 0x40, 0x32, 0x40, 0x33, 0xC0, 0x36, 0x40, 0x66, 0x40, 0x6D, 0xC0, 0xC8, 0x40, 0x18, 0x40, 0x00, 0x40, 0x00, 0x40, 0x00, 0x40, 0x00, 0x00},
+        {0x38, 0xC0, 0x6C, 0xC0, 0x46, 0xE0, 0x46, 0xC0, 0x46, 0xC0, 0x46, 0xE0, 0x6C, 0xC0, 0x38, 0xC0, 0x00, 0xC0, 0x00, 0xC0, 0x00, 0xC0, 0x00, 0x00},
+        {0x00, 0x40, 0x1C, 0x40, 0x22, 0x40, 0x22, 0x40, 0x22, 0x40, 0x22, 0x40, 0x36, 0x40, 0x1C, 0x40, 0x00, 0x40, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00},
+        {0x7F, 0xE0, 0x40, 0x20, 0x40, 0x20, 0x40, 0x20, 0x7F, 0xE0, 0x06, 0x00, 0xFF, 0xF0, 0x00, 0x00, 0x1F, 0x80, 0x20, 0x40, 0x20, 0x40, 0x1F, 0x80},
+        {0x00, 0x20, 0x08, 0x20, 0x14, 0x20, 0x22, 0x20, 0x41, 0xE0, 0x40, 0x20, 0x00, 0x20, 0x3F, 0xE0, 0x20, 0x00, 0x20, 0x00, 0x20, 0x00, 0x00, 0x00},
+        {0x01, 0x40, 0x3D, 0x40, 0x21, 0x40, 0x3D, 0xC0, 0x21, 0x40, 0x3D, 0x40, 0x01, 0x40, 0x1F, 0xC0, 0x00, 0x40, 0x00, 0x40, 0x00, 0x40, 0x00, 0x00}
+    };
 
-void startRoulette() {
-    rouletteState = RouletteState::SPINNING;
-    rouletteStartedMs = millis();
-    rouletteLastTickMs = rouletteStartedMs;
-    rouletteTickIntervalMs = 65;
-    rouletteDisplayCategory = random(CATEGORY_COUNT);
-}
-
-void updateRoulette() {
-    if (rouletteState != RouletteState::SPINNING) return;
-
-    const unsigned long now = millis();
-    const unsigned long elapsed = now - rouletteStartedMs;
-
-    if (now - rouletteLastTickMs >= rouletteTickIntervalMs) {
-        rouletteLastTickMs = now;
-        rouletteDisplayCategory = (rouletteDisplayCategory + 1) % CATEGORY_COUNT;
-
-        if (rouletteTickIntervalMs < 260) {
-            rouletteTickIntervalMs += 9;
+    void drawKoreanGlyph(uint16_t code, int x, int y, uint16_t color)
+    {
+        size_t low = 0;
+        size_t high = sizeof(koreanGlyphCodes) / sizeof(koreanGlyphCodes[0]);
+        while (low < high)
+        {
+            const size_t mid = low + (high - low) / 2;
+            if (koreanGlyphCodes[mid] < code)
+                low = mid + 1;
+            else
+                high = mid;
+        }
+        if (low < sizeof(koreanGlyphCodes) / sizeof(koreanGlyphCodes[0]) &&
+            koreanGlyphCodes[low] == code)
+        {
+            display.drawBitmap(x, y, koreanGlyphBitmaps[low], 16, 16, color);
         }
     }
 
-    if (elapsed >= 2800) {
-        rouletteResultCategory = rouletteDisplayCategory;
-        rouletteResultItem = random(categories[rouletteResultCategory].count);
-        rouletteState = RouletteState::RESULT;
+    int koreanTextWidth16(const char *text)
+    {
+        int width = 0;
+        const unsigned char *p = reinterpret_cast<const unsigned char *>(text);
+        while (*p)
+        {
+            if ((p[0] & 0xF0) == 0xE0 && p[1] && p[2])
+            {
+                width += 16;
+                p += 3;
+            }
+            else
+            {
+                width += 6;
+                ++p;
+            }
+        }
+        return width;
     }
-}
 
-void startDice() {
-    diceState = DiceState::ROLLING;
-    diceAccelerations = 0;
-    diceFace = random(1, 7);
-    diceTickIntervalMs = 220;
-    diceLastTickMs = millis();
-    diceResultAtMs = 0;
-}
-
-void accelerateDice() {
-    if (diceState != DiceState::ROLLING || diceAccelerations >= 5) return;
-
-    diceAccelerations++;
-    // Five button presses progressively shorten the roll interval.
-    diceTickIntervalMs = 220 - (diceAccelerations * 34);
-    if (diceAccelerations == 5) {
-        diceResultAtMs = millis() + 1000;
+    void drawKoreanText16At(const char *text, int x, int y, uint16_t color)
+    {
+        const unsigned char *p = reinterpret_cast<const unsigned char *>(text);
+        while (*p)
+        {
+            if ((p[0] & 0xF0) == 0xE0 && p[1] && p[2])
+            {
+                const uint16_t code = (uint16_t)(((p[0] & 0x0F) << 12) |
+                                                 ((p[1] & 0x3F) << 6) |
+                                                 (p[2] & 0x3F));
+                drawKoreanGlyph(code, x, y, color);
+                x += 16;
+                p += 3;
+            }
+            else
+            {
+                display.setTextSize(1);
+                display.setTextColor(color);
+                display.setCursor(x, y + 4);
+                display.write(*p);
+                x += 6;
+                ++p;
+            }
+        }
     }
-}
 
-void updateDice() {
-    if (diceState != DiceState::ROLLING) return;
+    void drawKoreanTextCentered(const char *text, int y, uint16_t color)
+    {
+        const int x = (SCREEN_WIDTH - koreanTextWidth16(text)) / 2;
+        drawKoreanText16At(text, x, y, color);
+    }
 
-    const unsigned long now = millis();
+    // The footer glyphs for "동" and "선" are rendered from a clean 12x12 font bitmap.
+    static const uint8_t menuDongGlyph12[24] = {0x3F, 0x80, 0x20, 0x00, 0x20, 0x00, 0x3F, 0x80, 0x04, 0x00, 0xFF, 0xE0, 0x00, 0x00, 0x1F, 0x00, 0x30, 0x80, 0x30, 0x80, 0x1F, 0x00, 0x00, 0x00};
+    static const uint8_t menuSeonGlyph12[24] = {0x18, 0x40, 0x18, 0x40, 0x18, 0x40, 0x1B, 0xC0, 0x64, 0x40, 0x42, 0x40, 0x00, 0x40, 0x10, 0x40, 0x10, 0x00, 0x10, 0x00, 0x1F, 0xC0, 0x00, 0x00};
 
-    if (now - diceLastTickMs >= diceTickIntervalMs) {
+    void drawChoiceGlyph12(uint16_t code, int x, int y, uint16_t color)
+    {
+        if (code == 0xB3D9) // 동
+        {
+            display.drawBitmap(x, y, menuDongGlyph12, 12, 12, color);
+            return;
+        }
+        if (code == 0xC120) // 선
+        {
+            display.drawBitmap(x, y, menuSeonGlyph12, 12, 12, color);
+            return;
+        }
+        size_t low = 0;
+        size_t high = sizeof(choiceGlyphCodes) / sizeof(choiceGlyphCodes[0]);
+        while (low < high)
+        {
+            const size_t mid = low + (high - low) / 2;
+            if (choiceGlyphCodes[mid] < code)
+                low = mid + 1;
+            else
+                high = mid;
+        }
+        if (low < sizeof(choiceGlyphCodes) / sizeof(choiceGlyphCodes[0]) &&
+            choiceGlyphCodes[low] == code)
+        {
+            display.drawBitmap(x, y, choiceGlyphBitmaps[low], 12, 12, color);
+            return;
+        }
+
+        // Search the extra glyphs used by the affirmative / negative result text.
+        for (size_t i = 0; i < sizeof(choiceExtraGlyphCodes) / sizeof(choiceExtraGlyphCodes[0]); ++i)
+        {
+            if (choiceExtraGlyphCodes[i] == code)
+            {
+                display.drawBitmap(x, y, choiceExtraGlyphBitmaps[i], 12, 12, color);
+                return;
+            }
+        }
+    }
+
+    int koreanTextWidth12(const char *text)
+    {
+        int width = 0;
+        const unsigned char *p = reinterpret_cast<const unsigned char *>(text);
+        while (*p)
+        {
+            if ((p[0] & 0xF0) == 0xE0 && p[1] && p[2])
+            {
+                width += 12;
+                p += 3;
+            }
+            else
+            {
+                width += 6;
+                ++p;
+            }
+        }
+        return width;
+    }
+
+    void drawKoreanText12At(const char *text, int x, int y, uint16_t color)
+    {
+        const unsigned char *p = reinterpret_cast<const unsigned char *>(text);
+        while (*p)
+        {
+            if ((p[0] & 0xF0) == 0xE0 && p[1] && p[2])
+            {
+                const uint16_t code = (uint16_t)(((p[0] & 0x0F) << 12) |
+                                                 ((p[1] & 0x3F) << 6) |
+                                                 (p[2] & 0x3F));
+                drawChoiceGlyph12(code, x, y, color);
+                x += 12;
+                p += 3;
+            }
+            else
+            {
+                display.setTextSize(1);
+                display.setTextColor(color);
+                display.setCursor(x, y + 2);
+                display.write(*p);
+                x += 6;
+                ++p;
+            }
+        }
+    }
+
+    void drawKoreanText12Centered(const char *text, int y, uint16_t color)
+    {
+        const int x = (SCREEN_WIDTH - koreanTextWidth12(text)) / 2;
+        drawKoreanText12At(text, x, y, color);
+    }
+
+    // Korean control hint used by the two menu screens.
+    // The 12x12 glyph row sits below a divider at y=49.
+    void drawMenuFooterKorean()
+    {
+        display.drawLine(0, 49, 127, 49, SSD1306_WHITE);
+        drawKoreanText12Centered("SW1/3 이동  SW2 선택", 51, SSD1306_WHITE);
+    }
+
+
+
+    // Compact 10x10 Hangul font for the game action labels.
+    // This keeps the full Korean labels inside the 128px-wide footer.
+    static const uint16_t controlGlyphCodes10[] = {0xB4A4, 0xB85C, 0xAC00, 0xAE30, 0xC2DC, 0xC791, 0xD558, 0xB2E4};
+    static const uint8_t controlGlyphBitmaps10[][20] = {
+        {0x01, 0x00, 0x7D, 0x00, 0x41, 0x00, 0x7D, 0x00, 0x01, 0x00, 0xFF, 0x00, 0x11, 0x00, 0x11, 0x00, 0x11, 0x00, 0x00, 0x00},
+        {0x00, 0x00, 0x7F, 0x00, 0x03, 0x00, 0x7F, 0x00, 0x60, 0x00, 0x7F, 0x00, 0x08, 0x00, 0xFF, 0x80, 0x00, 0x00, 0x00, 0x00},
+        {0x03, 0x00, 0x7B, 0x00, 0x0B, 0x00, 0x1B, 0xC0, 0x13, 0x00, 0x73, 0x00, 0xC3, 0x00, 0x03, 0x00, 0x03, 0x00, 0x00, 0x00},
+        {0x01, 0x00, 0x7D, 0x00, 0x0D, 0x00, 0x09, 0x00, 0x19, 0x00, 0x31, 0x00, 0x61, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00},
+        {0x11, 0x00, 0x11, 0x00, 0x31, 0x00, 0x31, 0x00, 0x39, 0x00, 0x6D, 0x00, 0xCD, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00},
+        {0x7B, 0x00, 0x1B, 0x00, 0x1B, 0xC0, 0x7F, 0x00, 0xC7, 0x00, 0x00, 0x00, 0x3F, 0x00, 0x03, 0x00, 0x03, 0x00, 0x00, 0x00},
+        {0x3B, 0x00, 0x03, 0x00, 0xFF, 0x00, 0x3B, 0x00, 0x6F, 0xC0, 0x6F, 0x00, 0x3B, 0x00, 0x03, 0x00, 0x03, 0x00, 0x00, 0x00},
+        {0x03, 0x00, 0x7B, 0x00, 0x43, 0x00, 0x43, 0xC0, 0x43, 0x00, 0x7F, 0x00, 0x03, 0x00, 0x03, 0x00, 0x03, 0x00, 0x00, 0x00}
+    };
+
+    void drawControlGlyph10(uint16_t code, int x, int y, uint16_t color)
+    {
+        for (size_t i = 0; i < sizeof(controlGlyphCodes10) / sizeof(controlGlyphCodes10[0]); ++i)
+        {
+            if (controlGlyphCodes10[i] == code)
+            {
+                display.drawBitmap(x, y, controlGlyphBitmaps10[i], 10, 10, color);
+                return;
+            }
+        }
+    }
+
+    int controlTextWidth10(const char *text)
+    {
+        int width = 0;
+        const unsigned char *p = reinterpret_cast<const unsigned char *>(text);
+        while (*p)
+        {
+            if ((p[0] & 0xF0) == 0xE0 && p[1] && p[2])
+            {
+                width += 10;
+                p += 3;
+            }
+            else
+            {
+                // A narrow 2px space keeps the two button/action groups readable.
+                width += (*p == ' ') ? 2 : 6;
+                ++p;
+            }
+        }
+        return width;
+    }
+
+    void drawControlText10At(const char *text, int x, int y, uint16_t color)
+    {
+        const unsigned char *p = reinterpret_cast<const unsigned char *>(text);
+        while (*p)
+        {
+            if ((p[0] & 0xF0) == 0xE0 && p[1] && p[2])
+            {
+                const uint16_t code = (uint16_t)(((p[0] & 0x0F) << 12) |
+                                                 ((p[1] & 0x3F) << 6) |
+                                                 (p[2] & 0x3F));
+                drawControlGlyph10(code, x, y, color);
+                x += 10;
+                p += 3;
+            }
+            else
+            {
+                if (*p == ' ')
+                {
+                    x += 2;
+                }
+                else
+                {
+                    display.setTextSize(1);
+                    display.setTextColor(color);
+                    display.setCursor(x, y + 1);
+                    display.write(*p);
+                    x += 6;
+                }
+                ++p;
+            }
+        }
+    }
+
+    void drawControlFooterKorean(const char *text)
+    {
+        // Reserve y=53..63 for the action labels; 10px Hangul fits in one line.
+        display.drawLine(0, 52, 127, 52, SSD1306_WHITE);
+        const int x = (SCREEN_WIDTH - controlTextWidth10(text)) / 2;
+        drawControlText10At(text, x, 54, SSD1306_WHITE);
+    }
+
+    // 9x9 glyphs for the CHOICE result prompt (NanumGothic Bold rasterized).
+    static const uint16_t choicePromptGlyphCodes9[] = {0xC544, 0xBB34, 0xD0A4, 0xB098, 0xB204, 0xB974, 0xC138, 0xC694, 0xB4A4, 0xB85C, 0xAC00, 0xAE30};
+    static const uint8_t choicePromptGlyphBitmaps9[][18] = {
+        {0x00, 0x00, 0x32, 0x00, 0x4A, 0x00, 0x4A, 0x00, 0x4B, 0x00, 0x4A, 0x00, 0x32, 0x00, 0x02, 0x00, 0x02, 0x00},
+        {0x00, 0x00, 0x3E, 0x00, 0x22, 0x00, 0x3E, 0x00, 0x00, 0x00, 0x7F, 0x00, 0x08, 0x00, 0x08, 0x00, 0x00, 0x00},
+        {0x00, 0x00, 0x32, 0x00, 0x0A, 0x00, 0x3A, 0x00, 0x12, 0x00, 0x32, 0x00, 0x02, 0x00, 0x02, 0x00, 0x00, 0x00},
+        {0x00, 0x00, 0x02, 0x00, 0x62, 0x00, 0x62, 0x00, 0x63, 0x00, 0x3E, 0x00, 0x02, 0x00, 0x02, 0x00, 0x00, 0x00},
+        {0x00, 0x00, 0x40, 0x00, 0x40, 0x00, 0x3E, 0x00, 0x00, 0x00, 0xFF, 0x00, 0x08, 0x00, 0x08, 0x00, 0x08, 0x00},
+        {0x00, 0x00, 0x7E, 0x00, 0x02, 0x00, 0x7E, 0x00, 0x40, 0x00, 0x7E, 0x00, 0x00, 0x00, 0xFF, 0x00, 0x00, 0x00},
+        {0x00, 0x00, 0x07, 0x00, 0x37, 0x00, 0x3F, 0x00, 0x37, 0x00, 0x7F, 0x00, 0x07, 0x00, 0x07, 0x00, 0x00, 0x00},
+        {0x00, 0x00, 0x00, 0x00, 0x3E, 0x00, 0x22, 0x00, 0x1C, 0x00, 0x14, 0x00, 0x7F, 0x00, 0x00, 0x00, 0x00, 0x00},
+        {0x00, 0x00, 0x02, 0x00, 0x7A, 0x00, 0x42, 0x00, 0x7A, 0x00, 0xFE, 0x00, 0x12, 0x00, 0x12, 0x00, 0x12, 0x00},
+        {0x00, 0x00, 0x7E, 0x00, 0x02, 0x00, 0x3E, 0x00, 0x40, 0x00, 0x3E, 0x00, 0x08, 0x00, 0xFF, 0x00, 0x00, 0x00},
+        {0x00, 0x00, 0x32, 0x00, 0x1A, 0x00, 0x0A, 0x00, 0x13, 0x00, 0x22, 0x00, 0x02, 0x00, 0x02, 0x00, 0x00, 0x00},
+        {0x00, 0x00, 0x3A, 0x00, 0x0A, 0x00, 0x0A, 0x00, 0x12, 0x00, 0x32, 0x00, 0x02, 0x00, 0x02, 0x00, 0x00, 0x00}
+    };
+
+    void drawChoicePromptGlyph9(uint16_t code, int x, int y, uint16_t color)
+    {
+        for (size_t i = 0; i < sizeof(choicePromptGlyphCodes9) / sizeof(choicePromptGlyphCodes9[0]); ++i)
+        {
+            if (choicePromptGlyphCodes9[i] == code)
+            {
+                display.drawBitmap(x, y, choicePromptGlyphBitmaps9[i], 9, 9, color);
+                return;
+            }
+        }
+    }
+
+    int choicePromptTextWidth9(const char *text)
+    {
+        int width = 0;
+        const unsigned char *p = reinterpret_cast<const unsigned char *>(text);
+        while (*p)
+        {
+            if ((p[0] & 0xF0) == 0xE0 && p[1] && p[2])
+            {
+                width += 9;
+                p += 3;
+            }
+            else
+            {
+                width += (*p == ' ') ? 2 : 6;
+                ++p;
+            }
+        }
+        return width;
+    }
+
+    void drawChoicePromptText9Centered(const char *text, int y, uint16_t color)
+    {
+        const int xStart = (SCREEN_WIDTH - choicePromptTextWidth9(text)) / 2;
+        int x = xStart;
+        const unsigned char *p = reinterpret_cast<const unsigned char *>(text);
+        while (*p)
+        {
+            if ((p[0] & 0xF0) == 0xE0 && p[1] && p[2])
+            {
+                const uint16_t code = (uint16_t)(((p[0] & 0x0F) << 12) |
+                                                 ((p[1] & 0x3F) << 6) |
+                                                 (p[2] & 0x3F));
+                drawChoicePromptGlyph9(code, x, y, color);
+                x += 9;
+                p += 3;
+            }
+            else if (*p == ' ')
+            {
+                x += 2;
+                ++p;
+            }
+            else
+            {
+                display.setTextSize(1);
+                display.setTextColor(color);
+                display.setCursor(x, y + 1);
+                display.write(*p);
+                x += 6;
+                ++p;
+            }
+        }
+    }
+
+    // ---------------------------------------------------------
+    // SINGLE LARGE KOREAN FOOD SLOT MACHINE
+    // ---------------------------------------------------------
+    void resetSlotMachine()
+    {
+        slotState = SlotState::READY;
+        slotCurrentIndex = random(FOOD_MENU_COUNT);
+        slotTargetIndex = slotCurrentIndex;
+        slotStartedMs = 0;
+        slotLastTickMs = 0;
+        slotFinishAtMs = 0;
+        slotTickIntervalMs = 48;
+    }
+
+    void startSlotMachine()
+    {
+        const unsigned long now = millis();
+        slotState = SlotState::SPINNING;
+        slotStartedMs = now;
+        slotLastTickMs = now;
+        slotFinishAtMs = now + (unsigned long)random(2600L, 3601L);
+        slotTickIntervalMs = 42;
+        slotTargetIndex = random(FOOD_MENU_COUNT);
+        if (slotTargetIndex == slotCurrentIndex)
+        {
+            slotTargetIndex = (slotTargetIndex + 1) % FOOD_MENU_COUNT;
+        }
+    }
+
+    void updateSlotMachine()
+    {
+        if (slotState != SlotState::SPINNING)
+            return;
+
+        const unsigned long now = millis();
+        const unsigned long totalDuration = slotFinishAtMs - slotStartedMs;
+        const unsigned long elapsed = now - slotStartedMs;
+        const unsigned long boundedElapsed = (elapsed > totalDuration) ? totalDuration : elapsed;
+        const unsigned long interval = 42UL + ((boundedElapsed * 180UL) / (totalDuration ? totalDuration : 1UL));
+        slotTickIntervalMs = interval;
+
+        if (now - slotLastTickMs >= slotTickIntervalMs)
+        {
+            slotLastTickMs = now;
+            slotCurrentIndex = (slotCurrentIndex + 1) % FOOD_MENU_COUNT;
+        }
+
+        if ((long)(now - slotFinishAtMs) >= 0)
+        {
+            slotCurrentIndex = slotTargetIndex;
+            slotState = SlotState::RESULT;
+        }
+    }
+
+    void drawSlotReelWindow()
+    {
+        const int previous = (slotCurrentIndex + FOOD_MENU_COUNT - 1) % FOOD_MENU_COUNT;
+        const int next = (slotCurrentIndex + 1) % FOOD_MENU_COUNT;
+
+        // One tall reel fills the old title area and uses the full OLED width.
+        display.drawRect(1, 0, 126, 52, SSD1306_WHITE);
+        display.fillRect(3, 17, 122, 18, SSD1306_WHITE);
+
+        drawKoreanTextCentered(foodMenus[previous], 1, SSD1306_WHITE);
+        drawKoreanTextCentered(foodMenus[slotCurrentIndex], 18, SSD1306_BLACK);
+        drawKoreanTextCentered(foodMenus[next], 35, SSD1306_WHITE);
+    }
+
+    void drawSlotMachine()
+    {
+        drawSlotReelWindow();
+
+        if (slotState == SlotState::READY)
+        {
+            // SW1 returns to the game list; SW2 starts the slot machine.
+            drawControlFooterKorean("SW1 뒤로가기 SW2 시작하기");
+        }
+        else if (slotState == SlotState::SPINNING)
+        {
+            drawKoreanText12Centered("배고파..!", 52, SSD1306_WHITE);
+        }
+        else
+        {
+            // After the result: SW1 returns to the game list, SW2 spins again.
+            drawControlFooterKorean("SW1 뒤로가기 SW2 다시하기");
+        }
+    }
+
+    // ---------------------------------------------------------
+    // DICE HELPERS
+    // ---------------------------------------------------------
+    void resetDice()
+    {
+        diceState = DiceState::READY;
+        diceFace = 1;
+        diceAccelerations = 0;
+        diceRotationStep = 0;
+        diceStartedMs = 0;
+        diceLastTickMs = 0;
+        diceFinishAtMs = 0;
+        diceRollDurationMs = 0;
+        diceTickIntervalMs = DICE_BASE_TICK_INTERVAL_MS;
+    }
+
+    void startDice()
+    {
+        const unsigned long now = millis();
+        // The first press produces one clear hop before the die starts tumbling.
+        diceState = DiceState::PRE_JUMP;
+        diceAccelerations = 0;
+        diceFace = random(1, 7);
+        diceRotationStep = 0;
+        diceStartedMs = now;
         diceLastTickMs = now;
-        diceFace = random(1, 7);
+        diceFinishAtMs = 0;
+        diceTickIntervalMs = DICE_BASE_TICK_INTERVAL_MS;
+
+        // The active rolling period is still randomized from 2 to 5 seconds.
+        diceRollDurationMs = (unsigned long)random(2000L, 5001L);
     }
 
-    if (diceAccelerations >= 5 && now >= diceResultAtMs) {
-        diceFace = random(1, 7);
-        diceState = DiceState::RESULT;
-    }
-}
+    void accelerateDice()
+    {
+        if (diceState != DiceState::ROLLING || diceAccelerations >= 5)
+            return;
 
-void startChoice() {
-    choiceState = ChoiceState::DECIDING;
-    choiceStartedMs = millis();
-    choiceLastFlipMs = choiceStartedMs;
-    choicePreviewYes = random(0, 2) == 1;
-}
+        ++diceAccelerations;
 
-void updateChoice() {
-    if (choiceState != ChoiceState::DECIDING) return;
-
-    const unsigned long now = millis();
-
-    if (now - choiceLastFlipMs >= 110) {
-        choiceLastFlipMs = now;
-        choicePreviewYes = !choicePreviewYes;
-    }
-
-    if (now - choiceStartedMs >= 3000) {
-        choiceResultYes = random(0, 2) == 1;
-        choiceState = ChoiceState::RESULT;
-    }
-}
-
-void drawGameMenu() {
-    drawHeader("MINI GAMES");
-    for (int i = 0; i < 4; ++i) {
-        const int y = 15 + (i * 9);
-        if (i == gameMenuIndex) {
-            display.fillRect(8, y - 1, 112, 9, SSD1306_WHITE);
-            display.setTextColor(SSD1306_BLACK);
-        } else {
-            display.setTextColor(SSD1306_WHITE);
+        // Every extra tap adds 0.4x the original speed:
+        // 1.4x, 1.8x, 2.2x, 2.6x, and 3.0x.
+        const float speedMultiplier =
+            1.0f + (DICE_SPEED_INCREASE_PER_TAP * (float)diceAccelerations);
+        uint16_t interval = (uint16_t)(((float)DICE_BASE_TICK_INTERVAL_MS / speedMultiplier) + 0.5f);
+        if (interval < DICE_MIN_TICK_INTERVAL_MS)
+        {
+            interval = DICE_MIN_TICK_INTERVAL_MS;
         }
-        display.setCursor(15, y);
-        display.print(gameMenuItems[i]);
-    }
-    display.setTextColor(SSD1306_WHITE);
-    drawFooter("SW1/3 MOVE  SW2 SELECT");
-}
+        diceTickIntervalMs = interval;
 
-void drawRoulette() {
-    drawHeader("FOOD ROULETTE");
-
-    if (rouletteState == RouletteState::READY) {
-        drawCentered("PICK A FOOD", 22, 1);
-        drawCentered("CATEGORY", 34, 2);
-        drawFooter("PRESS ANY BUTTON");
-    } else if (rouletteState == RouletteState::SPINNING) {
-        drawCentered("CHOOSING CATEGORY", 17, 1);
-        drawCentered(categories[rouletteDisplayCategory].name, 29, 2);
-        drawFooter("PLEASE WAIT...");
-    } else {
-        drawCentered("TODAY'S MENU", 14, 1);
-        drawCentered(categories[rouletteResultCategory].name, 25, 1);
-        drawCentered(categories[rouletteResultCategory].items[rouletteResultItem], 36, 2);
-        drawFooter("SW2: GAME MENU");
-    }
-}
-
-void drawDice() {
-    drawHeader("DICE");
-
-    if (diceState == DiceState::READY) {
-        drawCentered("ROLL THE DICE", 22, 1);
-        drawCentered("1 - 6", 34, 2);
-        drawFooter("PRESS ANY BUTTON");
-        return;
+        // Each tap adds 0.3 seconds to the current finish time (up to five taps).
+        diceFinishAtMs += DICE_EXTRA_TIME_PER_TAP_MS;
     }
 
-    if (diceState == DiceState::ROLLING) {
-        char progress[24];
-        snprintf(progress, sizeof(progress), "BOOST %d / 5", diceAccelerations);
-        drawCentered(progress, 14, 1);
-        drawCentered("ROLLING", 24, 1);
-        char face[2] = {(char)('0' + diceFace), '\0'};
-        drawCentered(face, 32, 3);
-        drawFooter(diceAccelerations < 5 ? "TAP TO SPEED UP" : "FINAL COUNTDOWN");
-    } else {
-        drawCentered("RESULT", 16, 1);
-        char face[2] = {(char)('0' + diceFace), '\0'};
-        drawCentered(face, 25, 3);
-        drawFooter("SW2: GAME MENU");
-    }
-}
+    void updateDice()
+    {
+        const unsigned long now = millis();
 
-void drawChoiceMenu() {
-    drawHeader("MAKE A CHOICE");
-    for (int i = 0; i < 4; ++i) {
-        const int y = 15 + (i * 9);
-        if (i == choiceMenuIndex) {
-            display.fillRect(8, y - 1, 112, 9, SSD1306_WHITE);
-            display.setTextColor(SSD1306_BLACK);
-        } else {
-            display.setTextColor(SSD1306_WHITE);
+        if (diceState == DiceState::PRE_JUMP)
+        {
+            if (now - diceStartedMs >= DICE_PRE_JUMP_MS)
+            {
+                // The initial hop has landed; start the timed tumble from here.
+                diceState = DiceState::ROLLING;
+                diceStartedMs = now;
+                diceLastTickMs = now;
+                diceFinishAtMs = now + diceRollDurationMs;
+            }
+            return;
         }
-        display.setCursor(15, y);
-        display.print(choiceMenuItems[i]);
-    }
-    display.setTextColor(SSD1306_WHITE);
-    drawFooter("SW1/3 MOVE  SW2 SELECT");
-}
 
-void drawChoice() {
-    drawHeader("YES OR NO?");
+        if (diceState != DiceState::ROLLING)
+            return;
 
-    if (choiceState == ChoiceState::READY) {
-        const char *question = choiceMenuItems[choiceType];
-        drawCentered(question, 20, 2);
-        drawCentered("YES / NO", 36, 1);
-        drawFooter("PRESS ANY BUTTON");
-    } else if (choiceState == ChoiceState::DECIDING) {
-        drawCentered(choiceMenuItems[choiceType], 14, 1);
-        drawCentered(choicePreviewYes ? "YES" : "NO", 25, 3);
-        drawFooter("DECIDING...");
-    } else {
-        drawCentered("FINAL ANSWER", 14, 1);
-        drawCentered(choiceResultYes ? "YES!" : "NO!", 24, 3);
-        drawFooter("SW2: GAME MENU");
+        if (now - diceLastTickMs >= diceTickIntervalMs)
+        {
+            diceLastTickMs = now;
+            diceFace = random(1, 7);
+            ++diceRotationStep;
+        }
+
+        // Signed subtraction keeps the deadline check safe across millis() rollover.
+        if ((long)(now - diceFinishAtMs) >= 0)
+        {
+            // Freeze the final face and return the cube to its grounded pose.
+            diceFace = random(1, 7);
+            diceRotationStep = 0;
+            diceState = DiceState::RESULT;
+        }
     }
-}
+
+    struct CubePoint
+    {
+        float x;
+        float y;
+        float z;
+    };
+
+    struct ProjectedCubePoint
+    {
+        int x;
+        int y;
+        float depth;
+    };
+
+    struct CubeFace
+    {
+        CubePoint center;
+        CubePoint axisU;
+        CubePoint axisV;
+        uint8_t value;
+    };
+
+    CubePoint rotateCubePoint(const CubePoint &point, float yaw, float pitch, float roll)
+    {
+        const float cy = cosf(yaw);
+        const float sy = sinf(yaw);
+        const float cp = cosf(pitch);
+        const float sp = sinf(pitch);
+        const float cr = cosf(roll);
+        const float sr = sinf(roll);
+
+        const float x1 = point.x * cy + point.z * sy;
+        const float z1 = -point.x * sy + point.z * cy;
+        const float y2 = point.y * cp - z1 * sp;
+        const float z2 = point.y * sp + z1 * cp;
+
+        CubePoint result;
+        result.x = x1 * cr - y2 * sr;
+        result.y = x1 * sr + y2 * cr;
+        result.z = z2;
+        return result;
+    }
+
+    ProjectedCubePoint projectCubePoint(const CubePoint &point, int centerX, int centerY,
+                                        float scale, float yaw, float pitch, float roll,
+                                        int jumpOffsetY)
+    {
+        const CubePoint rotated = rotateCubePoint(point, yaw, pitch, roll);
+        ProjectedCubePoint projected;
+        projected.x = centerX + (int)lroundf(rotated.x * scale);
+        projected.y = centerY - (int)lroundf(rotated.y * scale) + jumpOffsetY;
+        projected.depth = rotated.z;
+        return projected;
+    }
+
+    void drawCubePips(const CubeFace &face, int centerX, int centerY,
+                      float scale, float yaw, float pitch, float roll, int jumpOffsetY,
+                      uint16_t pipColor)
+    {
+        static const int8_t pips[6][6][2] = {
+            {{0, 0}},
+            {{-1, -1}, {1, 1}},
+            {{-1, -1}, {0, 0}, {1, 1}},
+            {{-1, -1}, {1, -1}, {-1, 1}, {1, 1}},
+            {{-1, -1}, {1, -1}, {0, 0}, {-1, 1}, {1, 1}},
+            {{-1, -1}, {1, -1}, {-1, 0}, {1, 0}, {-1, 1}, {1, 1}}};
+        const uint8_t count = face.value;
+
+        for (uint8_t i = 0; i < count; ++i)
+        {
+            const float u = (float)pips[count - 1][i][0] * 0.36f;
+            const float v = (float)pips[count - 1][i][1] * 0.36f;
+            CubePoint local = {
+                face.center.x + face.axisU.x * u + face.axisV.x * v,
+                face.center.y + face.axisU.y * u + face.axisV.y * v,
+                face.center.z + face.axisU.z * u + face.axisV.z * v};
+            const ProjectedCubePoint pip = projectCubePoint(local, centerX, centerY, scale,
+                                                            yaw, pitch, roll, jumpOffsetY);
+            // Keep pips inside each face; the result digit is shown separately after landing.
+            display.fillCircle(pip.x, pip.y, 2, pipColor);
+        }
+    }
+
+    void drawCubeDie(int centerX, int centerY, float scale, int faceValue,
+                     uint16_t rotationStep, int jumpOffsetY)
+    {
+        static const CubePoint vertices[8] = {
+            {-1, -1, -1}, {1, -1, -1}, {1, 1, -1}, {-1, 1, -1}, {-1, -1, 1}, {1, -1, 1}, {1, 1, 1}, {-1, 1, 1}};
+
+        // Face order: front(+Z), back(-Z), right(+X), left(-X), top(+Y), bottom(-Y).
+        static const uint8_t faceVertices[6][4] = {
+            {4, 5, 6, 7}, {1, 0, 3, 2}, {5, 1, 2, 6}, {0, 4, 7, 3}, {7, 6, 2, 3}, {0, 1, 5, 4}};
+        static const CubePoint faceCenters[6] = {
+            {0, 0, 1}, {0, 0, -1}, {1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}};
+        static const CubePoint faceU[6] = {
+            {1, 0, 0}, {-1, 0, 0}, {0, 0, -1}, {0, 0, 1}, {1, 0, 0}, {1, 0, 0}};
+        static const CubePoint faceV[6] = {
+            {0, 1, 0}, {0, 1, 0}, {0, 1, 0}, {0, 1, 0}, {0, 0, -1}, {0, 0, 1}};
+
+        const uint8_t frontValue = (uint8_t)((faceValue < 1 || faceValue > 6) ? 1 : faceValue);
+        const uint8_t faceValues[6] = {
+            frontValue, (uint8_t)(7 - frontValue), 2, 5, 3, 4};
+
+        // Independent angular velocities on all three axes create a true tumble,
+        // instead of the previous mostly horizontal spin with a small wobble.
+        const float phase = (float)rotationStep * 0.22f;
+        const float yaw = 0.35f + phase * 1.00f;   // Y axis
+        const float pitch = 0.58f + phase * 0.79f; // X axis
+        const float roll = -0.18f + phase * 1.17f; // Z axis
+
+        ProjectedCubePoint projectedVertices[8];
+        for (uint8_t i = 0; i < 8; ++i)
+        {
+            projectedVertices[i] = projectCubePoint(vertices[i], centerX, centerY, scale,
+                                                    yaw, pitch, roll, jumpOffsetY);
+        }
+
+        struct FaceOrder
+        {
+            uint8_t index;
+            float depth;
+            float facing;
+        };
+        FaceOrder order[6];
+        float mostFrontFacing = 0.0f;
+
+        for (uint8_t f = 0; f < 6; ++f)
+        {
+            const CubePoint normal = rotateCubePoint(faceCenters[f], yaw, pitch, roll);
+            float depth = 0.0f;
+            for (uint8_t v = 0; v < 4; ++v)
+            {
+                depth += projectedVertices[faceVertices[f][v]].depth;
+            }
+            order[f].index = f;
+            order[f].depth = depth * 0.25f;
+            order[f].facing = normal.z;
+            if (normal.z > mostFrontFacing)
+                mostFrontFacing = normal.z;
+            if (normal.z <= 0.001f)
+                order[f].depth = -100.0f;
+        }
+
+        // Painter's order: draw the far visible faces before the near faces.
+        for (uint8_t i = 0; i < 6; ++i)
+        {
+            for (uint8_t j = i + 1; j < 6; ++j)
+            {
+                if (order[j].depth < order[i].depth)
+                {
+                    const FaceOrder temp = order[i];
+                    order[i] = order[j];
+                    order[j] = temp;
+                }
+            }
+        }
+
+        // First fill all visible surfaces. The most front-facing surface is white;
+        // the two side surfaces are black with white pips, making the cube's planes
+        // and their common vertical edges easier to distinguish on a 1-bit OLED.
+        for (uint8_t oi = 0; oi < 6; ++oi)
+        {
+            const uint8_t f = order[oi].index;
+            if (order[oi].depth <= -99.0f)
+                continue;
+
+            const ProjectedCubePoint &a = projectedVertices[faceVertices[f][0]];
+            const ProjectedCubePoint &b = projectedVertices[faceVertices[f][1]];
+            const ProjectedCubePoint &c = projectedVertices[faceVertices[f][2]];
+            const ProjectedCubePoint &d = projectedVertices[faceVertices[f][3]];
+            const bool isFrontFace = order[oi].facing >= mostFrontFacing - 0.0001f;
+            const uint16_t faceColor = isFrontFace ? SSD1306_WHITE : SSD1306_BLACK;
+            const uint16_t pipColor = isFrontFace ? SSD1306_BLACK : SSD1306_WHITE;
+
+            display.fillTriangle(a.x, a.y, b.x, b.y, c.x, c.y, faceColor);
+            display.fillTriangle(a.x, a.y, c.x, c.y, d.x, d.y, faceColor);
+            drawCubePips(CubeFace{faceCenters[f], faceU[f], faceV[f], faceValues[f]},
+                         centerX, centerY, scale, yaw, pitch, roll, jumpOffsetY, pipColor);
+        }
+
+        // Draw the outlines only after every face is filled. Shared cube edges
+        // therefore use the exact same projected vertices and cannot be covered
+        // or shifted by a neighboring face's fill operation.
+        for (uint8_t oi = 0; oi < 6; ++oi)
+        {
+            const uint8_t f = order[oi].index;
+            if (order[oi].depth <= -99.0f)
+                continue;
+
+            for (uint8_t edge = 0; edge < 4; ++edge)
+            {
+                const uint8_t next = (uint8_t)((edge + 1U) & 0x03U);
+                const ProjectedCubePoint &a = projectedVertices[faceVertices[f][edge]];
+                const ProjectedCubePoint &b = projectedVertices[faceVertices[f][next]];
+                display.drawLine(a.x, a.y, b.x, b.y, SSD1306_WHITE);
+            }
+        }
+    }
+
+    int diceJumpOffset()
+    {
+        const unsigned long now = millis();
+
+        if (diceState == DiceState::PRE_JUMP)
+        {
+            // A single smooth hop: lift off, reach the peak, then land before rolling.
+            const float progress = (float)(now - diceStartedMs) / (float)DICE_PRE_JUMP_MS;
+            const float clamped = progress < 0.0f ? 0.0f : (progress > 1.0f ? 1.0f : progress);
+            const float arc = sinf(3.1415926f * clamped);
+            return -(int)lroundf(5.0f * arc);
+        }
+
+        if (diceState == DiceState::ROLLING)
+        {
+            // Each acceleration adds a little more lift to every bounce.
+            const unsigned long bouncePeriodMs = 360UL;
+            const float phase = (float)((now - diceStartedMs) % bouncePeriodMs) /
+                                (float)bouncePeriodMs;
+            const float arc = sinf(3.1415926f * phase);
+            const float jumpHeight = 2.0f + (1.1f * (float)diceAccelerations);
+            return -(int)lroundf(jumpHeight * arc);
+        }
+
+        // The die must be grounded when it has finished rolling.
+        return 0;
+    }
+
+    void drawDice()
+    {
+        // The die is positioned slightly lower and enlarged while keeping the
+        // bottom caption area clear on the 128x64 OLED.
+        constexpr int DICE_CENTER_X = 64;
+        constexpr int DICE_CENTER_Y = 32;
+        constexpr float DICE_DRAW_SCALE = 14.0f;
+
+        if (diceState == DiceState::READY)
+        {
+            drawCubeDie(DICE_CENTER_X, DICE_CENTER_Y, DICE_DRAW_SCALE, diceFace, 0, 0);
+            drawControlFooterKorean("SW1 뒤로가기 SW2 시작하기");
+            return;
+        }
+
+        if (diceState == DiceState::PRE_JUMP)
+        {
+            drawCubeDie(DICE_CENTER_X, DICE_CENTER_Y, DICE_DRAW_SCALE,
+                        diceFace, 0, diceJumpOffset());
+            drawFooter("GET READY...");
+            return;
+        }
+
+        if (diceState == DiceState::ROLLING)
+        {
+            // No BOOST counter: the Korean caption sits in the cleared footer band.
+            drawCubeDie(DICE_CENTER_X, DICE_CENTER_Y, DICE_DRAW_SCALE,
+                        diceFace, diceRotationStep, diceJumpOffset());
+            drawKoreanText12Centered("두근두근..", 51, SSD1306_WHITE);
+            return;
+        }
+
+        // Show the result on one horizontal line with a slightly smaller size-2 digit.
+        const char *resultLabel = "결과 :";
+        const int labelWidth = koreanTextWidth16(resultLabel);
+        constexpr int DIGIT_WIDTH = 12; // 6px default glyph * text size 2
+        constexpr int GAP = 4;
+        constexpr int SYMBOL_GAP = 4;
+        constexpr int SYMBOL_WIDTH = 12;
+        const int totalWidth = labelWidth + GAP + DIGIT_WIDTH + SYMBOL_GAP + SYMBOL_WIDTH;
+        const int startX = (SCREEN_WIDTH - totalWidth) / 2;
+        const int resultY = 23;
+
+        drawKoreanText16At(resultLabel, startX, resultY, SSD1306_WHITE);
+        display.setTextSize(2);
+        display.setTextColor(SSD1306_WHITE);
+        const int numberX = startX + labelWidth + GAP;
+        display.setCursor(numberX, resultY);
+        display.print(diceFace);
+        display.setCursor(numberX + DIGIT_WIDTH + SYMBOL_GAP, resultY);
+        display.print('!');
+        drawControlFooterKorean("SW1 뒤로가기 SW2 다시하기");
+    }
+
+    // ---------------------------------------------------------
+    // YES / NO CHOICE HELPERS (kept as before)
+    // ---------------------------------------------------------
+    void resetChoice()
+    {
+        choiceState = ChoiceState::READY;
+        choicePreviewYes = true;
+        choiceResultYes = false;
+        choiceStartedMs = 0;
+        choiceLastFlipMs = 0;
+    }
+
+    void startChoice()
+    {
+        choiceState = ChoiceState::DECIDING;
+        choiceStartedMs = millis();
+        choiceLastFlipMs = choiceStartedMs;
+        choicePreviewYes = true;
+    }
+
+    void updateChoice()
+    {
+        if (choiceState != ChoiceState::DECIDING)
+            return;
+
+        const unsigned long now = millis();
+        const unsigned long elapsed = now - choiceStartedMs;
+
+        if (elapsed >= CHOICE_DECISION_DURATION_MS)
+        {
+            // The final YES / NO result remains fully random, independent of
+            // which side happened to be highlighted on the previous frame.
+            choiceResultYes = random(0, 2) == 1;
+            choiceState = ChoiceState::RESULT;
+            return;
+        }
+
+        // Smoothly accelerate toward the middle, then decelerate toward the end.
+        const float progress = (float)elapsed / (float)CHOICE_DECISION_DURATION_MS;
+        const float speedCurve = sinf(3.1415926f * progress);
+        const float intervalRange = (float)(CHOICE_FLIP_SLOW_MS - CHOICE_FLIP_FAST_MS);
+        const unsigned long flipInterval = (unsigned long)(
+            (float)CHOICE_FLIP_SLOW_MS - (intervalRange * speedCurve));
+
+        if (now - choiceLastFlipMs >= flipInterval)
+        {
+            choiceLastFlipMs = now;
+            choicePreviewYes = !choicePreviewYes;
+        }
+    }
+
+    void drawGameMenu()
+    {
+        drawHeader("MINI GAMES");
+        for (int i = 0; i < 4; ++i)
+        {
+            const int y = 13 + (i * 9);
+            if (i == gameMenuIndex)
+            {
+                display.fillRect(8, y - 1, 112, 9, SSD1306_WHITE);
+                display.setTextColor(SSD1306_BLACK);
+            }
+            else
+            {
+                display.setTextColor(SSD1306_WHITE);
+            }
+            display.setCursor(15, y);
+            display.print(gameMenuItems[i]);
+        }
+        display.setTextColor(SSD1306_WHITE);
+        drawMenuFooterKorean();
+    }
+
+    void drawChoiceMenu()
+    {
+        // The heading is removed so the four Korean options have more room.
+        // 12px Hangul glyphs fit four rows above the footer on a 64px display.
+        for (int i = 0; i < 4; ++i)
+        {
+            const int y = i * 12;
+            const uint16_t textColor = (i == choiceMenuIndex)
+                                           ? SSD1306_BLACK
+                                           : SSD1306_WHITE;
+
+            if (i == choiceMenuIndex)
+            {
+                display.fillRect(5, y, 118, 12, SSD1306_WHITE);
+            }
+            drawKoreanText12Centered(choiceMenuItems[i], y, textColor);
+        }
+        display.setTextColor(SSD1306_WHITE);
+        drawMenuFooterKorean();
+    }
+
+    void drawChoiceBox(int x, const char *label, bool highlighted)
+    {
+        constexpr int BOX_Y = 23;
+        constexpr int BOX_WIDTH = 58;
+        constexpr int BOX_HEIGHT = 25;
+
+        if (highlighted)
+        {
+            display.fillRect(x, BOX_Y, BOX_WIDTH, BOX_HEIGHT, SSD1306_WHITE);
+        }
+        else
+        {
+            display.drawRect(x, BOX_Y, BOX_WIDTH, BOX_HEIGHT, SSD1306_WHITE);
+        }
+
+        const int labelWidth = koreanTextWidth12(label);
+        const int labelX = x + (BOX_WIDTH - labelWidth) / 2;
+        const uint16_t labelColor = highlighted ? SSD1306_BLACK : SSD1306_WHITE;
+        drawKoreanText12At(label, labelX, BOX_Y + 6, labelColor);
+    }
+
+    void drawChoice()
+    {
+        static const char *yesLabels[] = {"할래?", "갈래?", "살래?"};
+        static const char *yesResults[] = {"해보자고!!", "가보자고!!", "사보자고!!"};
+        static const char *noResults[] = {"하지말자..", "가지말자..", "사지말자.."};
+        static const char *noSecondaryResults[] = {
+            "가만히 있자..",
+            "집에 있자..",
+            "돈 아껴야지"};
+        const int safeChoiceType = (choiceType < 0 || choiceType > 2) ? 0 : choiceType;
+
+        if (choiceState == ChoiceState::READY)
+        {
+            drawKoreanText12Centered("어쩐담..", 4, SSD1306_WHITE);
+            drawChoiceBox(4, yesLabels[safeChoiceType], false);
+            drawChoiceBox(66, "말래?", false);
+            drawControlFooterKorean("SW1 뒤로가기 SW2 시작하기");
+        }
+        else if (choiceState == ChoiceState::DECIDING)
+        {
+            drawKoreanText12Centered("어쩐담..", 4, SSD1306_WHITE);
+            drawChoiceBox(4, yesLabels[safeChoiceType], choicePreviewYes);
+            drawChoiceBox(66, "말래?", !choicePreviewYes);
+            // Match the animated caption to the selected question.
+            const char *decidingMessage = "할까..말까..";
+            if (safeChoiceType == 1)
+                decidingMessage = "갈까..말까..";
+            else if (safeChoiceType == 2)
+                decidingMessage = "살까..말까..";
+            drawKoreanText12Centered(decidingMessage, 52, SSD1306_WHITE);
+        }
+        else
+        {
+            if (choiceResultYes)
+            {
+                drawKoreanText12Centered(yesResults[safeChoiceType], 19, SSD1306_WHITE);
+            }
+            else
+            {
+                // Each negative result now has a message tailored to its question.
+                drawKoreanText12Centered(noResults[safeChoiceType], 9, SSD1306_WHITE);
+                drawKoreanText12Centered(noSecondaryResults[safeChoiceType], 27, SSD1306_WHITE);
+            }
+            display.drawLine(0, 52, 127, 52, SSD1306_WHITE);
+            drawChoicePromptText9Centered("아무키나 누르세요 : 뒤로가기", 54, SSD1306_WHITE);
+        }
+    }
 } // namespace
 
-void initGameScreen(uint8_t sdaPin, uint8_t sclPin) {
+void initGameScreen(uint8_t sdaPin, uint8_t sclPin)
+{
     Wire.begin(sdaPin, sclPin);
 
-    if (!display.begin(SSD1306_SWITCHCAPVCC, SCREEN_ADDRESS)) {
+    if (!display.begin(SSD1306_SWITCHCAPVCC, SCREEN_ADDRESS))
+    {
         Serial.println("[GAME] OLED initialization failed");
         oledReady = false;
         return;
@@ -348,7 +1311,7 @@ void initGameScreen(uint8_t sdaPin, uint8_t sclPin) {
     page = GamePage::GAME_MENU;
     gameMenuIndex = 0;
     choiceMenuIndex = 0;
-    resetRoulette();
+    resetSlotMachine();
     resetDice();
     resetChoice();
     display.clearDisplay();
@@ -356,71 +1319,135 @@ void initGameScreen(uint8_t sdaPin, uint8_t sclPin) {
     Serial.println("[GAME] Ready");
 }
 
-void exitGameScreen() {
+void exitGameScreen()
+{
     page = GamePage::GAME_MENU;
-    resetRoulette();
+    resetSlotMachine();
     resetDice();
     resetChoice();
 }
 
-bool handleGameButtons(bool sw1, bool sw2, bool sw3) {
+bool handleGameButtons(bool sw1, bool sw2, bool sw3)
+{
     const bool any = sw1 || sw2 || sw3;
-    if (!any) return false;
+    if (!any)
+        return false;
 
-    if (page == GamePage::GAME_MENU) {
-        if (sw1) gameMenuIndex = (gameMenuIndex + 3) % 4;
-        if (sw3) gameMenuIndex = (gameMenuIndex + 1) % 4;
+    if (page == GamePage::GAME_MENU)
+    {
+        if (sw1)
+            gameMenuIndex = (gameMenuIndex + 3) % 4;
+        if (sw3)
+            gameMenuIndex = (gameMenuIndex + 1) % 4;
 
-        if (sw2) {
-            switch (gameMenuIndex) {
-                case 0:
-                    page = GamePage::ROULETTE;
-                    resetRoulette();
-                    break;
-                case 1:
-                    page = GamePage::DICE;
-                    resetDice();
-                    break;
-                case 2:
-                    page = GamePage::CHOICE_MENU;
-                    choiceMenuIndex = 0;
-                    break;
-                case 3:
-                    return true;
+        if (sw2)
+        {
+            switch (gameMenuIndex)
+            {
+            case 0:
+                page = GamePage::SLOT_MACHINE;
+                resetSlotMachine();
+                break;
+            case 1:
+                page = GamePage::DICE;
+                resetDice();
+                break;
+            case 2:
+                page = GamePage::CHOICE_MENU;
+                choiceMenuIndex = 0;
+                break;
+            case 3:
+                return true;
             }
         }
         return false;
     }
 
-    if (page == GamePage::ROULETTE) {
-        if (rouletteState == RouletteState::READY) {
-            startRoulette();
-        } else if (rouletteState == RouletteState::RESULT && sw2) {
-            page = GamePage::GAME_MENU;
-        }
-        return false;
-    }
-
-    if (page == GamePage::DICE) {
-        if (diceState == DiceState::READY) {
-            startDice();
-        } else if (diceState == DiceState::ROLLING) {
-            // Any button press during the roll adds one acceleration.
-            accelerateDice();
-        } else if (diceState == DiceState::RESULT && sw2) {
-            page = GamePage::GAME_MENU;
-        }
-        return false;
-    }
-
-    if (page == GamePage::CHOICE_MENU) {
-        if (sw1) choiceMenuIndex = (choiceMenuIndex + 3) % 4;
-        if (sw3) choiceMenuIndex = (choiceMenuIndex + 1) % 4;
-
-        if (sw2) {
-            if (choiceMenuIndex == 3) {
+    if (page == GamePage::SLOT_MACHINE)
+    {
+        if (slotState == SlotState::READY)
+        {
+            if (sw1)
+            {
+                // SW1: return to the mini-game list without starting.
                 page = GamePage::GAME_MENU;
-            } else {
+            }
+            else if (sw2)
+            {
+                // SW2: start the slot machine.
+                startSlotMachine();
+            }
+        }
+        else if (slotState == SlotState::RESULT)
+        {
+            if (sw1)
+            {
+                // SW1: return to the mini-game list.
+                page = GamePage::GAME_MENU;
+            }
+            else if (sw2)
+            {
+                // SW2: replay immediately, keeping the previous result visible
+                // until the new reel begins moving.
+                startSlotMachine();
+            }
+        }
+        return false;
+    }
+
+    if (page == GamePage::DICE)
+    {
+        if (diceState == DiceState::READY)
+        {
+            if (sw1)
+            {
+                // SW1: return to the mini-game list without rolling.
+                page = GamePage::GAME_MENU;
+            }
+            else if (sw2)
+            {
+                // SW2: begin the opening jump and dice roll.
+                startDice();
+            }
+        }
+        else if (diceState == DiceState::ROLLING)
+        {
+            // Any of the three buttons can accelerate the die, up to five taps.
+            accelerateDice();
+        }
+        else if (diceState == DiceState::RESULT)
+        {
+            if (sw1)
+            {
+                // SW1: return to the mini-game list.
+                page = GamePage::GAME_MENU;
+            }
+            else if (sw2)
+            {
+                // SW2: replay immediately with a fresh hop and random duration.
+                startDice();
+            }
+        }
+        // Inputs during the short PRE_JUMP phase are ignored so the opening
+        // hop remains visible and the first additional tap accelerates rolling.
+        return false;
+    }
+
+    if (page == GamePage::CHOICE_MENU)
+    {
+        if (sw1)
+            choiceMenuIndex = (choiceMenuIndex + 3) % 4;
+        if (sw3)
+            choiceMenuIndex = (choiceMenuIndex + 1) % 4;
+
+        if (sw2)
+        {
+            if (choiceMenuIndex == 3)
+            {
+                page = GamePage::GAME_MENU;
+            }
+            else
+            {
                 choiceType = choiceMenuIndex;
                 resetChoice();
                 page = GamePage::CHOICE;
@@ -429,10 +1456,24 @@ bool handleGameButtons(bool sw1, bool sw2, bool sw3) {
         return false;
     }
 
-    if (page == GamePage::CHOICE) {
-        if (choiceState == ChoiceState::READY) {
-            startChoice();
-        } else if (choiceState == ChoiceState::RESULT && sw2) {
+    if (page == GamePage::CHOICE)
+    {
+        if (choiceState == ChoiceState::READY)
+        {
+            if (sw1)
+            {
+                // SW1: return to the question list without starting the decision.
+                page = GamePage::CHOICE_MENU;
+            }
+            else if (sw2)
+            {
+                // SW2: start the left/right decision animation.
+                startChoice();
+            }
+        }
+        else if (choiceState == ChoiceState::RESULT)
+        {
+            // Any button returns to the question list from the result screen.
             page = GamePage::CHOICE_MENU;
         }
         return false;
@@ -441,32 +1482,35 @@ bool handleGameButtons(bool sw1, bool sw2, bool sw3) {
     return false;
 }
 
-void stepGameScreen() {
-    if (!oledReady) return;
+void stepGameScreen()
+{
+    if (!oledReady)
+        return;
 
-    updateRoulette();
+    updateSlotMachine();
     updateDice();
     updateChoice();
 
     display.clearDisplay();
     display.setTextColor(SSD1306_WHITE);
 
-    switch (page) {
-        case GamePage::GAME_MENU:
-            drawGameMenu();
-            break;
-        case GamePage::ROULETTE:
-            drawRoulette();
-            break;
-        case GamePage::DICE:
-            drawDice();
-            break;
-        case GamePage::CHOICE_MENU:
-            drawChoiceMenu();
-            break;
-        case GamePage::CHOICE:
-            drawChoice();
-            break;
+    switch (page)
+    {
+    case GamePage::GAME_MENU:
+        drawGameMenu();
+        break;
+    case GamePage::SLOT_MACHINE:
+        drawSlotMachine();
+        break;
+    case GamePage::DICE:
+        drawDice();
+        break;
+    case GamePage::CHOICE_MENU:
+        drawChoiceMenu();
+        break;
+    case GamePage::CHOICE:
+        drawChoice();
+        break;
     }
 
     display.display();
