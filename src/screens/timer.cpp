@@ -65,7 +65,7 @@ static const uint16_t timerGlyphBitmaps[][12] = {
     {0x004, 0x084, 0x0C4, 0x0DC, 0x3E4, 0x224, 0x0FC, 0x0FC, 0x004, 0x0FC, 0x080, 0x0FE},
     {0x002, 0x042, 0x042, 0x042, 0x042, 0x0E2, 0x1A2, 0x332, 0x21A, 0x002, 0x002, 0x002},
     {0x004, 0x0C4, 0x0C4, 0x0C4, 0x1E4, 0x334, 0x204, 0x1FC, 0x0FC, 0x004, 0x004, 0x004},
-    {0x1E4, 0x324, 0x234, 0x3E4, 0x1C4, 0x0FC, 0x0FC, 0x004, 0x0FC, 0x080, 0x0FE, 0x000},
+    {0x0F4, 0x194, 0x11C, 0x1F4, 0x0E4, 0x0FC, 0x0FC, 0x004, 0x0FC, 0x080, 0x0FE, 0x000},
     {0x000, 0x008, 0x3EC, 0x08E, 0x1CC, 0x328, 0x008, 0x0F8, 0x008, 0x008, 0x008, 0x000},
     {0x002, 0x3F2, 0x0C2, 0x0CE, 0x1E2, 0x332, 0x202, 0x07C, 0x0C6, 0x082, 0x0C6, 0x07C},
     {0x0FC, 0x030, 0x048, 0x084, 0x000, 0x0FC, 0x020, 0x020, 0x078, 0x084, 0x084, 0x078},
@@ -84,9 +84,9 @@ static const uint16_t timerJipBitmap[12] = {
     0x062,
     0x092,
     0x10A,
-    0x206,
     0x002,
-    0x0FC,
+    0x002,
+    0x084,
     0x084,
     0x0FC,
     0x084,
@@ -94,18 +94,18 @@ static const uint16_t timerJipBitmap[12] = {
 };
 
 static const uint16_t timerJungBitmap[12] = {
-    0x0FC,
+    0x1FE,
     0x030,
     0x048,
     0x084,
     0x102,
     0x000,
+    0x1FE,
+    0x030,
     0x0FC,
-    0x030,
-    0x030,
-    0x078,
-    0x084,
-    0x078
+    0x102,
+    0x102,
+    0x0FC
 };
 
 int timerGlyphWidth(uint16_t) {
@@ -387,38 +387,29 @@ void drawTimerScreen() {
     display.setCursor(17, 1);
     display.print(timeText);
 
-    // 반복 / 집중 / 휴식 정보를 R / F / B로 한 줄에 표시.
-    char repeatText[20];
+    // 반복 횟수는 Cycle, 집중과 휴식 시간은 F/B 약자로 표시합니다.
+    // 기본 형식: Cycle 0 | F 25m | B 5m
+    char cycleText[20];
     char focusText[20];
     char breakText[20];
 
-    // 각 칸에 R(반복), F(집중), B(휴식)와 값을 한 줄로 표시합니다.
-    // 숫자가 세 자리 이상일 때는 단위를 생략해 옆 칸과 겹치지 않게 합니다.
+    // 첫 번째 칸은 최대 48픽셀입니다. 100회 이상은 Cycle99+로 축약합니다.
     if (completedSessions > 99) {
-        snprintf(repeatText, sizeof(repeatText), "R99+");
+        snprintf(cycleText, sizeof(cycleText), "Cycle99+");
     } else {
-        snprintf(repeatText, sizeof(repeatText), "R%u회", completedSessions);
+        snprintf(cycleText, sizeof(cycleText), "Cycle %u", completedSessions);
     }
 
-    if (focusMinutes > 99) {
-        snprintf(focusText, sizeof(focusText), "F%u", focusMinutes);
-    } else {
-        snprintf(focusText, sizeof(focusText), "F%u분", focusMinutes);
-    }
+    snprintf(focusText, sizeof(focusText), "F %um", focusMinutes);
+    snprintf(breakText, sizeof(breakText), "B %um", breakMinutes);
 
-    if (breakMinutes > 99) {
-        snprintf(breakText, sizeof(breakText), "B%u", breakMinutes);
-    } else {
-        snprintf(breakText, sizeof(breakText), "B%u분", breakMinutes);
-    }
-
-    // 세 영역의 중앙에 배치합니다.
-    const int repeatX = (42 - timerTextWidth(repeatText)) / 2;
-    const int focusX = 43 + (42 - timerTextWidth(focusText)) / 2;
-    const int breakX = 86 + (42 - timerTextWidth(breakText)) / 2;
-    drawTimerText(repeatText, repeatX < 0 ? 0 : repeatX, 29, SSD1306_WHITE);
-    drawTimerText(focusText, focusX < 43 ? 43 : focusX, 29, SSD1306_WHITE);
-    drawTimerText(breakText, breakX < 86 ? 86 : breakX, 29, SSD1306_WHITE);
+    // Cycle 영역은 48픽셀, F/B 영역은 각각 40픽셀로 나누어 배치합니다.
+    const int cycleX = (48 - timerTextWidth(cycleText)) / 2;
+    const int focusX = 48 + (40 - timerTextWidth(focusText)) / 2;
+    const int breakX = 88 + (40 - timerTextWidth(breakText)) / 2;
+    drawTimerText(cycleText, cycleX < 0 ? 0 : cycleX, 29, SSD1306_WHITE);
+    drawTimerText(focusText, focusX < 48 ? 48 : focusX, 29, SSD1306_WHITE);
+    drawTimerText(breakText, breakX < 88 ? 88 : breakX, 29, SSD1306_WHITE);
 
     // 하단 메뉴 글자는 기존 픽셀 글꼴과 동일한 크기로 표시합니다.
     drawButton(0, 42, "설정");

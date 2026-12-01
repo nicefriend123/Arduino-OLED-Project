@@ -116,8 +116,8 @@ void loop() {
 
     // LETTER
     if (currentScreen() == ScreenMode::LETTER) {
-        // SW3: HOME
-        if (buttons.sw3) {
+        // SW1: BACK TO HOME
+        if (buttons.sw1) {
             exitLetterScreen();
             changeScreen(ScreenMode::HOME);
             resetHomeScreen();
@@ -126,7 +126,8 @@ void loop() {
             return;
         }
 
-        handleLetterButtons(buttons.sw1, buttons.sw2);
+        // SW2: confirm "없어요" and start the melody.
+        handleLetterButtons(false, buttons.sw2);
         stepLetterScreen();
         return;
     }

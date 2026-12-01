@@ -1,6 +1,8 @@
 #include "letter.h"
+#include "puppy.h"
 
 #include <Arduino.h>
+#include <stdio.h>
 #include <Wire.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
@@ -12,11 +14,12 @@ constexpr uint8_t SCREEN_HEIGHT = 64;
 constexpr int8_t OLED_RESET = -1;
 constexpr uint8_t SCREEN_ADDRESS = 0x3C;
 
-constexpr unsigned long DRAW_INTERVAL_MS = 120;
-
 // 원곡 18.10초부터 145.15초까지 재생한다.
 // 상대 재생 시간은 약 127.05초(127050ms)이다.
 constexpr uint32_t SONG_DURATION_MS = 127050UL;
+
+// 8프레임 애니메이션의 프레임 간격(140ms)에 맞춰 OLED를 갱신한다.
+constexpr uint32_t PLAYER_SCREEN_REFRESH_MS = 140UL;
 
 // 음표 사이의 짧은 검출 공백을 부드럽게 연결하는 기준
 constexpr uint32_t SAME_NOTE_BRIDGE_MS = 150;
@@ -107,6 +110,175 @@ Adafruit_SSD1306 display(
     &Wire,
     OLED_RESET
 );
+
+bool oledReady = false;
+bool playing = false;
+bool paused = false;
+
+
+// 12x12 Hangul glyphs used by the one-page safety confirmation screen.
+// Each row occupies two bytes (MSB first), compatible with Adafruit_GFX drawBitmap().
+struct HangulGlyph {
+    uint16_t code;
+    uint8_t bitmap[24];
+};
+
+const HangulGlyph HANGUL_GLYPHS[] = {
+    {0xAC00, {0x00, 0x00, 0x00, 0x80, 0x3C, 0x80, 0x04, 0x80, 0x04, 0x80, 0x0C, 0xC0, 0x08, 0x80, 0x30, 0x80, 0x20, 0x80, 0x00, 0x80, 0x00, 0x80, 0x00, 0x00}}, // 가
+    {0xAE30, {0x00, 0x00, 0x00, 0x00, 0x3E, 0x80, 0x06, 0x80, 0x06, 0x80, 0x04, 0x80, 0x08, 0x80, 0x18, 0x80, 0x20, 0x80, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00}}, // 기
+    {0xB098, {0x00, 0x00, 0x00, 0x80, 0x20, 0x80, 0x20, 0x80, 0x20, 0x80, 0x20, 0xC0, 0x20, 0x80, 0x3E, 0x80, 0x00, 0x80, 0x00, 0x80, 0x00, 0x80, 0x00, 0x00}}, // 나
+    {0xB3C4, {0x00, 0x00, 0x00, 0x00, 0x1F, 0x80, 0x10, 0x00, 0x10, 0x00, 0x10, 0x00, 0x1F, 0x80, 0x04, 0x00, 0x06, 0x00, 0x3F, 0xC0, 0x00, 0x00, 0x00, 0x00}}, // 도
+    {0xB4A4, {0x00, 0x00, 0x00, 0x00, 0x3E, 0x80, 0x20, 0x80, 0x30, 0x80, 0x1E, 0x80, 0x03, 0x80, 0x3E, 0x80, 0x08, 0x80, 0x08, 0x80, 0x00, 0x00, 0x00, 0x00}}, // 뒤
+    {0xB78C, {0x00, 0x00, 0x00, 0x80, 0x1E, 0x80, 0x06, 0x80, 0x38, 0xC0, 0x37, 0x80, 0x18, 0x80, 0x0F, 0x80, 0x10, 0x80, 0x10, 0x80, 0x1F, 0x80, 0x00, 0x00}}, // 람
+    {0xB85C, {0x00, 0x00, 0x00, 0x00, 0x1F, 0x80, 0x00, 0x80, 0x1F, 0x80, 0x10, 0x00, 0x10, 0x00, 0x0F, 0x80, 0x06, 0x00, 0x3F, 0xC0, 0x00, 0x00, 0x00, 0x00}}, // 로
+    {0xB9AC, {0x00, 0x00, 0x00, 0x00, 0x3E, 0x80, 0x02, 0x80, 0x06, 0x80, 0x3C, 0x80, 0x20, 0x80, 0x3F, 0x80, 0x18, 0x80, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00}}, // 리
+    {0xBB34, {0x00, 0x00, 0x1F, 0x80, 0x10, 0x80, 0x10, 0x80, 0x1F, 0x80, 0x00, 0x00, 0x3F, 0xC0, 0x06, 0x00, 0x04, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00}}, // 무
+    {0xC0AC, {0x00, 0x00, 0x00, 0x80, 0x08, 0x80, 0x08, 0x80, 0x08, 0x80, 0x18, 0xC0, 0x1C, 0x80, 0x36, 0x80, 0x20, 0x80, 0x00, 0x80, 0x00, 0x80, 0x00, 0x00}}, // 사
+    {0xC18C, {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x00, 0x0E, 0x00, 0x19, 0x80, 0x30, 0x80, 0x04, 0x00, 0x06, 0x00, 0x3F, 0xC0, 0x00, 0x00, 0x00, 0x00}}, // 소
+    {0xC218, {0x00, 0x00, 0x00, 0x00, 0x06, 0x00, 0x0F, 0x00, 0x19, 0x80, 0x00, 0x00, 0x3F, 0xC0, 0x06, 0x00, 0x04, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00}}, // 수
+    {0xC544, {0x00, 0x00, 0x00, 0x80, 0x1C, 0x80, 0x26, 0x80, 0x22, 0x80, 0x22, 0xC0, 0x22, 0x80, 0x34, 0x80, 0x08, 0x80, 0x00, 0x80, 0x00, 0x80, 0x00, 0x00}}, // 아
+    {0xC5B4, {0x00, 0x00, 0x00, 0x00, 0x1C, 0x80, 0x36, 0x80, 0x22, 0x80, 0x23, 0x80, 0x22, 0x80, 0x34, 0x80, 0x08, 0x80, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00}}, // 어
+    {0xC5C6, {0x00, 0x00, 0x18, 0x80, 0x36, 0x80, 0x23, 0x80, 0x22, 0x80, 0x1C, 0x80, 0x00, 0x80, 0x14, 0x80, 0x1D, 0x80, 0x17, 0xC0, 0x08, 0x00, 0x00, 0x00}}, // 없
+    {0xC5D0, {0x00, 0x00, 0x00, 0x00, 0x39, 0x40, 0x25, 0x40, 0x27, 0x40, 0x27, 0x40, 0x25, 0x40, 0x39, 0x40, 0x01, 0x40, 0x01, 0x40, 0x00, 0x00, 0x00, 0x00}}, // 에
+    {0xC62C, {0x00, 0x00, 0x0F, 0x00, 0x19, 0x80, 0x10, 0x80, 0x0F, 0x00, 0x3E, 0xC0, 0x1F, 0x80, 0x1F, 0x80, 0x1F, 0x80, 0x10, 0x00, 0x1F, 0x80, 0x00, 0x00}}, // 올
+    {0xC694, {0x00, 0x00, 0x00, 0x00, 0x0F, 0x00, 0x19, 0x80, 0x30, 0x80, 0x11, 0x80, 0x0F, 0x00, 0x09, 0x00, 0x19, 0x00, 0x3F, 0xC0, 0x00, 0x00, 0x00, 0x00}}, // 요
+    {0xC704, {0x00, 0x00, 0x00, 0x00, 0x1E, 0x80, 0x22, 0x80, 0x36, 0x80, 0x1C, 0x80, 0x23, 0x80, 0x3C, 0x80, 0x08, 0x80, 0x08, 0x80, 0x00, 0x00, 0x00, 0x00}}, // 위
+    {0xC774, {0x00, 0x00, 0x00, 0x00, 0x1C, 0x80, 0x36, 0x80, 0x22, 0x80, 0x22, 0x80, 0x22, 0x80, 0x16, 0x80, 0x08, 0x80, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00}}, // 이
+    {0xC788, {0x00, 0x00, 0x08, 0x80, 0x3E, 0x80, 0x22, 0x80, 0x22, 0x80, 0x1C, 0x80, 0x08, 0x80, 0x09, 0x80, 0x0D, 0x80, 0x1F, 0xC0, 0x00, 0x00, 0x00, 0x00}}, // 있
+    {0xC8FC, {0x00, 0x00, 0x1F, 0x00, 0x03, 0x00, 0x07, 0x00, 0x1D, 0x80, 0x00, 0x00, 0x3F, 0xC0, 0x06, 0x00, 0x04, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00}}, // 주
+};
+
+const uint8_t HANGUL_GLYPH_COUNT =
+    sizeof(HANGUL_GLYPHS) / sizeof(HANGUL_GLYPHS[0]);
+
+const uint8_t* findHangulGlyph(uint16_t code) {
+    for (uint8_t i = 0; i < HANGUL_GLYPH_COUNT; ++i) {
+        if (HANGUL_GLYPHS[i].code == code) {
+            return HANGUL_GLYPHS[i].bitmap;
+        }
+    }
+    return nullptr;
+}
+
+int utf8TextWidth12(const char* text) {
+    int width = 0;
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(text);
+
+    while (*p) {
+        if ((p[0] & 0xF0) == 0xE0 && p[1] && p[2]) {
+            width += 12;
+            p += 3;
+        } else if (*p == ' ') {
+            width += 4;
+            ++p;
+        } else {
+            width += 6;
+            ++p;
+        }
+    }
+    return width;
+}
+
+void drawKoreanTextAt12(const char* text, int x, int y) {
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(text);
+
+    while (*p) {
+        if ((p[0] & 0xF0) == 0xE0 && p[1] && p[2]) {
+            const uint16_t code = static_cast<uint16_t>(
+                ((p[0] & 0x0F) << 12) |
+                ((p[1] & 0x3F) << 6) |
+                (p[2] & 0x3F)
+            );
+
+            const uint8_t* bitmap = findHangulGlyph(code);
+            if (bitmap) {
+                display.drawBitmap(x, y, bitmap, 12, 12, SSD1306_WHITE);
+            }
+            x += 12;
+            p += 3;
+        } else if (*p == ' ') {
+            x += 4;
+            ++p;
+        } else {
+            display.setTextSize(1);
+            display.setTextColor(SSD1306_WHITE);
+            display.setCursor(x, y + 2);
+            display.write(*p);
+            x += 6;
+            ++p;
+        }
+    }
+}
+
+void drawKoreanTextCentered12(const char* text, int y) {
+    const int x = (128 - utf8TextWidth12(text)) / 2;
+    drawKoreanTextAt12(text, x, y);
+}
+
+void drawLetterWarningScreen() {
+    if (!oledReady) return;
+
+    display.clearDisplay();
+    display.setTextColor(SSD1306_WHITE);
+
+    // 안내문은 기존 12x12 한글 글리프로 중앙 정렬한다.
+    drawKoreanTextCentered12("주위에 사람이", 1);
+    drawKoreanTextCentered12("아무도 없나요?", 15);
+    drawKoreanTextCentered12("소리가 나올 수 있어요", 28);
+
+    // SW1 / SW2를 각각 독립된 네모 상자 안에 표시한다.
+    // 각 상자: 윗줄은 버튼 번호, 아랫줄은 한글 기능 안내.
+    constexpr int BOX_Y = 41;
+    constexpr int BOX_H = 22;
+    constexpr int BOX_W = 62;
+    constexpr int LEFT_BOX_X = 1;
+    constexpr int RIGHT_BOX_X = 65;
+
+    display.drawRect(LEFT_BOX_X, BOX_Y, BOX_W, BOX_H, SSD1306_WHITE);
+    display.drawRect(RIGHT_BOX_X, BOX_Y, BOX_W, BOX_H, SSD1306_WHITE);
+
+    display.setTextSize(1);
+    display.setTextColor(SSD1306_WHITE);
+    display.drawLine(LEFT_BOX_X + 1, 50, LEFT_BOX_X + BOX_W - 2, 50, SSD1306_WHITE);
+    display.drawLine(RIGHT_BOX_X + 1, 50, RIGHT_BOX_X + BOX_W - 2, 50, SSD1306_WHITE);
+
+    display.setCursor(23, 42);
+    display.print(F("SW1"));
+    drawKoreanTextAt12("뒤로가기", 8, 51);
+
+    display.setCursor(87, 42);
+    display.print(F("SW2"));
+    drawKoreanTextAt12("없어요", 78, 51);
+
+    display.display();
+}
+
+// 화면 함수보다 아래에서 정의되므로 먼저 선언한다.
+uint32_t getPlaybackElapsed();
+
+void drawLetterPlaybackScreen() {
+    if (!oledReady) return;
+
+    uint32_t elapsed = getPlaybackElapsed();
+    if (elapsed > SONG_DURATION_MS) elapsed = SONG_DURATION_MS;
+
+    display.clearDisplay();
+
+    // SW2로 재생이 시작되면 강아지 애니메이션과 눈 내리는 배경을 표시한다.
+    // 상단 PLAYING/PAUSED/FINISHED 문구, 경과 시간, 구분선은 표시하지 않는다.
+    puppyDrawFrame(display, elapsed);
+
+    // 재생 위치만 화면 맨 아래의 얇은 막대로 유지한다.
+    display.drawRect(2, 56, 124, 6, SSD1306_WHITE);
+    const uint32_t progressWidth =
+        (elapsed * 120UL) / SONG_DURATION_MS;
+    if (progressWidth > 0) {
+        display.fillRect(4, 58, static_cast<int16_t>(progressWidth), 2,
+                         SSD1306_WHITE);
+    }
+
+    display.display();
+}
 
 struct LetterNote {
     uint32_t startMs;
@@ -400,14 +572,12 @@ constexpr LetterNote melody[] = {
 constexpr size_t MELODY_COUNT = sizeof(melody) / sizeof(melody[0]);
 
 uint8_t buzzerPin = 23;
-bool oledReady = false;
-bool playing = false;
-bool paused = false;
+bool confirmationAccepted = false;
 int currentNoteIndex = -1;
 uint16_t currentFrequency = 0;
 uint32_t elapsedBeforePause = 0;
 unsigned long playbackStartedAt = 0;
-unsigned long lastDrawMs = 0;
+unsigned long lastPlayerScreenDrawMs = 0;
 
 // startSong()과 resumeSong()에서 사용하므로 미리 선언한다.
 void updateSong();
@@ -431,6 +601,7 @@ void startSong() {
     playbackStartedAt = millis();
     currentNoteIndex = -1;
     currentFrequency = 0;
+    lastPlayerScreenDrawMs = 0;
 
     playing = true;
     paused = false;
@@ -698,66 +869,6 @@ void updateSong() {
     }
 }
 
-void drawLetterScreen() {
-    if (!oledReady) return;
-
-    uint32_t elapsed = getPlaybackElapsed();
-    if (elapsed > SONG_DURATION_MS) {
-        elapsed = SONG_DURATION_MS;
-    }
-
-    display.clearDisplay();
-    display.setTextColor(SSD1306_WHITE);
-
-    display.setTextSize(1);
-    display.setCursor(0, 0);
-    display.print(F("LETTER PLAYER"));
-    display.drawLine(0, 10, 127, 10, SSD1306_WHITE);
-
-    // 상태 뒤에 플레이어 경과 시간을 mm:ss 형식으로 표시한다.
-    // 예: PLAYING 01:14
-    display.setTextSize(1);
-    display.setCursor(0, 18);
-
-    if (paused) {
-        display.print(F("PAUSED "));
-    } else if (playing) {
-        display.print(F("PLAYING "));
-    } else if (elapsed >= SONG_DURATION_MS) {
-        display.print(F("FINISHED "));
-    } else {
-        display.print(F("READY "));
-    }
-
-    const uint32_t totalSeconds = elapsed / 1000UL;
-    const uint32_t minutes = totalSeconds / 60UL;
-    const uint32_t seconds = totalSeconds % 60UL;
-
-    if (minutes < 10) display.print('0');
-    display.print(minutes);
-    display.print(':');
-    if (seconds < 10) display.print('0');
-    display.print(seconds);
-
-    const uint8_t progressWidth = static_cast<uint8_t>(
-        (elapsed * 116UL) / SONG_DURATION_MS
-    );
-
-    display.drawRect(5, 31, 118, 7, SSD1306_WHITE);
-    if (progressWidth > 0) {
-        display.fillRect(6, 32, progressWidth, 5, SSD1306_WHITE);
-    }
-
-    display.setCursor(0, 44);
-    display.print(F("SW1 REPLAY"));
-    display.setCursor(72, 44);
-    display.print(F("SW2 PAUSE"));
-    display.setCursor(0, 55);
-    display.print(F("SW3 EXIT"));
-
-    display.display();
-}
-
 } // namespace
 
 void initLetterScreen(
@@ -782,40 +893,38 @@ void initLetterScreen(
     currentFrequency = 0;
     playing = false;
     paused = false;
-    lastDrawMs = 0;
+    confirmationAccepted = false;
+    lastPlayerScreenDrawMs = 0;
 
-    startSong();
-    drawLetterScreen();
-
-    Serial.println(F("[LETTER] Vocal melody ready"));
+    // Entering LETTER only shows the safety prompt; audio does not start yet.
+    drawLetterWarningScreen();
+    Serial.println(F("[LETTER] Safety confirmation screen ready"));
 }
 
 void handleLetterButtons(bool sw1, bool sw2) {
-    if (sw1) {
+    // SW1 is handled in main.cpp so the screen manager can return to HOME.
+    (void)sw1;
+
+    // SW2 means "없어요": confirm that nobody is nearby and start the melody.
+    if (sw2 && !confirmationAccepted) {
+        confirmationAccepted = true;
         startSong();
-        Serial.println(F("[LETTER] Replay"));
-        return;
-    }
-
-    if (sw2) {
-        if (!playing) return;
-
-        if (paused) {
-            resumeSong();
-        } else {
-            pauseSong();
-        }
+        Serial.println(F("[LETTER] Confirmed: nobody nearby; playback started"));
     }
 }
 
 void stepLetterScreen() {
+    // 안내 화면은 정지 상태로 두고, SW2 확인 후에만 음악과 백구 애니메이션을 실행한다.
     updateSong();
 
-    const unsigned long now = millis();
-    if (now - lastDrawMs < DRAW_INTERVAL_MS) return;
+    if (!confirmationAccepted) return;
 
-    lastDrawMs = now;
-    drawLetterScreen();
+    const unsigned long now = millis();
+    if (lastPlayerScreenDrawMs == 0 ||
+        now - lastPlayerScreenDrawMs >= PLAYER_SCREEN_REFRESH_MS) {
+        lastPlayerScreenDrawMs = now;
+        drawLetterPlaybackScreen();
+    }
 }
 
 void exitLetterScreen() {
@@ -826,6 +935,8 @@ void exitLetterScreen() {
     currentNoteIndex = -1;
     currentFrequency = 0;
     elapsedBeforePause = 0;
+    confirmationAccepted = false;
+    lastPlayerScreenDrawMs = 0;
 
     if (oledReady) {
         display.clearDisplay();
